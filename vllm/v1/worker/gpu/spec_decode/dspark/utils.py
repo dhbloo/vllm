@@ -23,6 +23,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     _should_share,
     get_target_lm_head,
+    maybe_share_target_embed,
 )
 
 logger = init_logger(__name__)
@@ -110,16 +111,13 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_inner = draft_model.model
 
     target_embed = getattr(target_inner, "embed_tokens", None)
-    draft_embed = getattr(draft_inner, "embed_tokens", None)
-    # Last PP stage only has PPMissingLayer for target embed; load real weights.
+    # Retain the legacy fallback for target architectures that do not yet
+    # instantiate their embedding on the last PP stage.
     if isinstance(target_embed, PPMissingLayer):
-        target_embed = _load_target_embed_tokens_for_pp(vllm_config, target_model)
-    if target_embed is not None and _should_share(
-        draft_model, "has_own_embed_tokens", draft_embed, target_embed
-    ):
-        if draft_embed is not None:
-            del draft_inner.embed_tokens
-        draft_inner.embed_tokens = target_embed
+        target_inner.embed_tokens = _load_target_embed_tokens_for_pp(
+            vllm_config, target_model
+        )
+    maybe_share_target_embed(draft_model, draft_inner, target_inner)
 
     target_lm_head = get_target_lm_head(target_model, target_language_model)
     draft_lm_head = getattr(draft_model, "lm_head", None)
