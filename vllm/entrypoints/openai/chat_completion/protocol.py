@@ -987,6 +987,51 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def check_generation_prompt(cls, data):
         if not isinstance(data, dict):
             return data
+
+        messages = data.get("messages")
+        if isinstance(messages, list):
+            for index, message in enumerate(messages):
+                if not isinstance(message, dict) or "partial" not in message:
+                    continue
+                if not isinstance(message["partial"], bool):
+                    raise VLLMValidationError(
+                        "`partial` must be a JSON boolean.",
+                        parameter=f"messages.{index}.partial",
+                    )
+
+            partial_indices = [
+                index
+                for index, message in enumerate(messages)
+                if isinstance(message, dict) and message.get("partial") is True
+            ]
+            if partial_indices:
+                last_index = len(messages) - 1
+                if partial_indices != [last_index]:
+                    raise VLLMValidationError(
+                        "Only the final chat message can set `partial=true`.",
+                        parameter="messages",
+                    )
+                partial_message = messages[last_index]
+                if partial_message.get("role") != "assistant":
+                    raise VLLMValidationError(
+                        "The message with `partial=true` must have role `assistant`.",
+                        parameter=f"messages.{last_index}.role",
+                    )
+                if data.get("add_generation_prompt") is True:
+                    raise VLLMValidationError(
+                        "`partial=true` cannot be combined with "
+                        "`add_generation_prompt=true`.",
+                        parameter="add_generation_prompt",
+                    )
+                if data.get("continue_final_message") is False:
+                    raise VLLMValidationError(
+                        "`partial=true` cannot be combined with "
+                        "`continue_final_message=false`.",
+                        parameter="continue_final_message",
+                    )
+                data["add_generation_prompt"] = False
+                data["continue_final_message"] = True
+
         if data.get("continue_final_message") and data.get("add_generation_prompt"):
             raise VLLMValidationError(
                 "Cannot set both `continue_final_message` and "

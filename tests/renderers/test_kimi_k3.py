@@ -5,9 +5,14 @@ from typing import Any
 
 import pytest
 
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams
-from vllm.renderers.kimi_k3 import KimiK3Renderer, _merge_k3_media_io_kwargs
+from vllm.renderers.kimi_k3 import (
+    _K3_PARTIAL_RESPONSE_SUFFIX,
+    KimiK3Renderer,
+    _merge_k3_media_io_kwargs,
+)
 from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.registry import TokenizerRegistry
 
@@ -24,11 +29,18 @@ class StubTokenizer:
         self.token_ids = token_ids
         self.calls: list[dict[str, Any]] = []
         self.conversations: list[list[dict[str, Any]]] = []
+        self.encoded_text: list[tuple[str, bool]] = []
 
     def apply_chat_template(self, conversation, **kwargs) -> list[int]:
         self.conversations.append(conversation)
         self.calls.append(kwargs)
         return list(self.token_ids)
+
+    def encode(self, text: str, *, allow_special_tokens: bool = True) -> list[int]:
+        self.encoded_text.append((text, allow_special_tokens))
+        if text == _K3_PARTIAL_RESPONSE_SUFFIX:
+            return [90, 91]
+        return [10, 11]
 
 
 @dataclass
@@ -107,6 +119,103 @@ def test_apply_chat_template_forces_tokenize_and_pins_return_dict():
     assert kwargs["return_dict"] is False
     assert kwargs["tools"] == tools
     assert kwargs["thinking"] is True
+
+
+def _render_partial(message: dict[str, Any], token_ids: list[int]):
+    tokenizer = StubTokenizer(token_ids)
+    renderer = _make_renderer(tokenizer)
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "kimi-k3",
+            "messages": [
+                {"role": "user", "content": "Continue"},
+                {"role": "assistant", "partial": True, **message},
+            ],
+        }
+    )
+    conversation, prompt = renderer.render_messages(
+        request.messages,
+        request.build_chat_params(None, "string"),
+    )
+    return tokenizer, conversation, prompt
+
+
+def test_render_messages_continues_partial_content_prefix():
+    tokenizer, conversation, prompt = _render_partial(
+        {"content": "The answer begins"},
+        [7, 8, 9, 90, 91],
+    )
+
+    assert prompt["prompt_token_ids"] == [7, 8, 9]
+    assert tokenizer.conversations[-1] == conversation
+    assert tokenizer.calls[-1]["add_generation_prompt"] is False
+    assert tokenizer.calls[-1]["continue_final_message"] is False
+    assert tokenizer.encoded_text == [(_K3_PARTIAL_RESPONSE_SUFFIX, True)]
+
+
+def test_render_messages_continues_named_empty_response():
+    tokenizer, conversation, prompt = _render_partial(
+        {"name": "Kal'tsit", "content": ""},
+        [7, 8, 9, 90, 91],
+    )
+
+    assert prompt["prompt_token_ids"] == [7, 8, 9]
+    assert conversation[-1]["name"] == "Kal'tsit"
+    assert tokenizer.conversations[-1][-1]["name"] == "Kal'tsit"
+
+
+def test_render_messages_continues_reasoning_and_content_prefix():
+    tokenizer, _, prompt = _render_partial(
+        {
+            "reasoning_content": "First inspect the constraints.",
+            "content": "The answer begins",
+        },
+        [7, 8, 9, 90, 91],
+    )
+
+    assert prompt["prompt_token_ids"] == [7, 8, 9]
+    assert tokenizer.conversations[-1][-1]["reasoning"] == (
+        "First inspect the constraints."
+    )
+
+
+def test_render_messages_continues_partial_reasoning_prefix():
+    tokenizer, conversation, prompt = _render_partial(
+        {"reasoning_content": "First inspect the constraints, then", "content": ""},
+        [7, 8, 9],
+    )
+
+    assert prompt["prompt_token_ids"] == [7, 8, 9, 10, 11]
+    assert tokenizer.conversations[-1] == conversation[:-1]
+    assert tokenizer.calls[-1]["add_generation_prompt"] is True
+    assert tokenizer.encoded_text == [("First inspect the constraints, then", False)]
+
+
+def test_apply_chat_template_rejects_missing_partial_response_suffix():
+    with pytest.raises(VLLMValidationError, match="partial response suffix"):
+        _render_partial({"content": "prefix"}, [7, 8, 9])
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"content": ""},
+        {
+            "reasoning_content": "thinking",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": "{}"},
+                }
+            ],
+        },
+    ],
+)
+def test_apply_chat_template_rejects_unsupported_partial_message(message):
+    with pytest.raises(VLLMValidationError):
+        _render_partial(message, [7, 8, 9])
 
 
 def test_apply_chat_template_translates_standard_thinking_kwargs():

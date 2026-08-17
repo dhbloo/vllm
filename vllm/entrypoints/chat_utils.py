@@ -358,6 +358,9 @@ class CustomChatCompletionMessageParam(TypedDict, total=False):
     reasoning: str | None
     """The reasoning content for interleaved thinking."""
 
+    partial: bool
+    """Whether the assistant message is an unfinished generation prefix."""
+
     tools: list[ChatCompletionFunctionToolParam] | None
     """The tools for developer role."""
 
@@ -394,6 +397,9 @@ class ConversationMessage(TypedDict, total=False):
 
     reasoning_content: str | None
     """Deprecated: The reasoning content for interleaved thinking."""
+
+    partial: bool
+    """Whether the assistant message is an unfinished generation prefix."""
 
     tools: list[ChatCompletionFunctionToolParam] | None
     """The tools for developer role."""
@@ -1870,6 +1876,8 @@ def _parse_chat_message_content(
                 result_msg["reasoning_content"] = cast(
                     str, reasoning
                 )  # keep compatibility
+            if "partial" in parsed_msg:
+                result_msg["partial"] = cast(bool, parsed_msg["partial"])
         elif role == "tool":
             parsed_msg = _ToolParser(message)
             if "tool_call_id" in parsed_msg:

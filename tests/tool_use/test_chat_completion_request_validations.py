@@ -119,6 +119,72 @@ def test_no_reasoning_fields_unchanged():
     assert "reasoning_content" not in assistant_msg
 
 
+@pytest.mark.parametrize(
+    "partial_message",
+    [
+        {"content": "The answer begins", "partial": True},
+        {"content": "", "name": "Kal'tsit", "partial": True},
+        {
+            "content": "The answer begins",
+            "reasoning_content": "First inspect the constraints.",
+            "partial": True,
+        },
+    ],
+)
+def test_partial_assistant_message_enables_continuation(partial_message):
+    request = ChatCompletionRequest.model_validate(
+        {
+            "messages": [
+                {"role": "user", "content": "Continue"},
+                {"role": "assistant", **partial_message},
+            ],
+            "model": "kimi-k3",
+        }
+    )
+
+    assert request.add_generation_prompt is False
+    assert request.continue_final_message is True
+    assert request.messages[-1]["partial"] is True
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [
+            {"role": "assistant", "content": "prefix", "partial": True},
+            {"role": "user", "content": "later message"},
+        ],
+        [{"role": "user", "content": "prefix", "partial": True}],
+    ],
+)
+def test_partial_message_must_be_final_assistant(messages):
+    with pytest.raises(VLLMValidationError, match="partial=true"):
+        ChatCompletionRequest.model_validate(
+            {
+                "messages": messages,
+                "model": "kimi-k3",
+            }
+        )
+
+
+@pytest.mark.parametrize("partial", [1, "true"])
+def test_partial_message_requires_json_boolean(partial):
+    with pytest.raises(VLLMValidationError, match="JSON boolean"):
+        ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {"role": "user", "content": "Continue"},
+                    {
+                        "role": "assistant",
+                        "content": "prefix",
+                        "partial": partial,
+                    },
+                ],
+                "model": "kimi-k3",
+            }
+        )
+
+
 SAMPLE_TOOL = {
     "type": "function",
     "function": {

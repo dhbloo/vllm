@@ -24,6 +24,9 @@ from .params import ChatParams
 # and request-level media_io_kwargs still take precedence over this default.
 _K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None}}
 _K3_THINKING_EFFORTS = ("low", "high", "max")
+_K3_PARTIAL_RESPONSE_SUFFIX = (
+    "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
+)
 
 
 def _merge_k3_media_io_kwargs(
@@ -170,7 +173,77 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
-        return self.get_tokenizer().apply_chat_template(conversation, **kwargs)
+
+        partial_message = conversation[-1] if conversation else None
+        if not isinstance(partial_message, dict) or not partial_message.get("partial"):
+            return self.get_tokenizer().apply_chat_template(conversation, **kwargs)
+
+        if partial_message.get("role") != "assistant":
+            raise VLLMValidationError(
+                "Kimi K3 partial completion requires an assistant message.",
+                parameter="messages",
+            )
+        if partial_message.get("tool_calls"):
+            raise VLLMValidationError(
+                "Kimi K3 partial completion does not support tool calls.",
+                parameter="messages",
+            )
+
+        reasoning = partial_message.get("reasoning")
+        content = partial_message.get("content")
+        name = partial_message.get("name")
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise VLLMValidationError(
+                "Kimi K3 partial reasoning must be a string.",
+                parameter="messages",
+            )
+        if content is not None and not isinstance(content, str):
+            raise VLLMValidationError(
+                "Kimi K3 partial content must be a string.",
+                parameter="messages",
+            )
+
+        tokenizer = self.get_tokenizer()
+        has_response_prefix = bool(content) or bool(name)
+        if has_response_prefix:
+            if reasoning and not kwargs.get("thinking", True):
+                raise VLLMValidationError(
+                    "Kimi K3 reasoning continuation requires thinking to be enabled.",
+                    parameter="reasoning_effort",
+                )
+            kwargs["add_generation_prompt"] = False
+            kwargs["continue_final_message"] = False
+            token_ids = tokenizer.apply_chat_template(conversation, **kwargs)
+            suffix_ids = tokenizer.encode(  # type: ignore[call-arg]
+                _K3_PARTIAL_RESPONSE_SUFFIX,
+                allow_special_tokens=True,
+            )
+            if not suffix_ids or token_ids[-len(suffix_ids) :] != suffix_ids:
+                raise VLLMValidationError(
+                    "Kimi K3 could not locate the partial response suffix.",
+                    parameter="messages",
+                )
+            return token_ids[: -len(suffix_ids)]
+
+        if reasoning:
+            if not kwargs.get("thinking", True):
+                raise VLLMValidationError(
+                    "Kimi K3 reasoning continuation requires thinking to be enabled.",
+                    parameter="reasoning_effort",
+                )
+            kwargs["add_generation_prompt"] = True
+            kwargs["continue_final_message"] = False
+            token_ids = tokenizer.apply_chat_template(conversation[:-1], **kwargs)
+            prefix_ids = tokenizer.encode(  # type: ignore[call-arg]
+                reasoning,
+                allow_special_tokens=False,
+            )
+            return [*token_ids, *prefix_ids]
+
+        raise VLLMValidationError(
+            "Kimi K3 partial completion requires content, reasoning, or a name.",
+            parameter="messages",
+        )
 
     def render_messages(
         self,
