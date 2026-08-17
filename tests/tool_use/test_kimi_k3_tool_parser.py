@@ -23,6 +23,7 @@ SEP = "<|sep|>"
 THINK_OPEN = f"{OPEN}think{SEP}"
 THINK_CLOSE = f"{CLOSE}think{SEP}"
 RESPONSE_CLOSE = f"{CLOSE}response{SEP}"
+MESSAGE_CLOSE = f"{CLOSE}message{SEP}"
 
 
 class DummyTokenizer:
@@ -402,6 +403,40 @@ def test_streaming_consumed_response_prefix_no_call_keeps_content():
 
     assert "".join(message.content or "" for message in messages) == "OK"
     assert all(CLOSE not in (message.content or "") for message in messages)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 7, len(MESSAGE_CLOSE) + 5])
+def test_streaming_content_stops_at_message_close(chunk_size: int):
+    parser = KimiK3ToolParser(DummyTokenizer())
+    request = _request()
+    model_output = f"Hello{MESSAGE_CLOSE}"
+    previous_text = ""
+    previous_ids: list[int] = []
+    content = ""
+
+    for start in range(0, len(model_output), chunk_size):
+        chunk = model_output[start : start + chunk_size]
+        current_text = previous_text + chunk
+        current_ids = [*previous_ids, start]
+        delta = parser.extract_tool_calls_streaming(
+            previous_text=previous_text,
+            current_text=current_text,
+            delta_text=chunk,
+            previous_token_ids=previous_ids,
+            current_token_ids=current_ids,
+            delta_token_ids=[start],
+            request=request,
+        )
+        if delta is not None and delta.content:
+            content += delta.content
+        previous_text = current_text
+        previous_ids = current_ids
+
+    unary = KimiK3ToolParser(DummyTokenizer()).extract_tool_calls(
+        model_output,
+        request,
+    )
+    assert content == unary.content == "Hello"
 
 
 def test_delegating_parser_tool_choice_none_strips_xtml_and_suppresses_calls():
