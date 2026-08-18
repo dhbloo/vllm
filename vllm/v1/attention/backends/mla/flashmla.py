@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
+    reshape_attn_lse_for_spec_decode,
     reshape_attn_output_for_spec_decode,
     reshape_query_for_spec_decode,
 )
@@ -348,5 +349,7 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
             )
 
         o = reshape_attn_output_for_spec_decode(o)
+        if lse is not None:
+            lse = reshape_attn_lse_for_spec_decode(lse)
 
         return o, lse

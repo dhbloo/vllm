@@ -848,6 +848,20 @@ def reshape_attn_output_for_spec_decode(attn_output: torch.Tensor) -> torch.Tens
     return attn_output.view(total_tokens, attn_output.shape[2], attn_output.shape[3])
 
 
+def reshape_attn_lse_for_spec_decode(attn_lse: torch.Tensor) -> torch.Tensor:
+    """Flatten FlashMLA's ``[B, H, S]`` speculative-decode LSE layout.
+
+    Attention output uses ``[B, S, H, D]`` and is flattened to ``[T, H, D]``.
+    LSE keeps heads before the speculative sequence dimension, so it must be
+    transposed before flattening to preserve the same token order.
+    """
+    if attn_lse.dim() == 2:
+        return attn_lse
+    assert attn_lse.dim() == 3, f"attn_lse must be 3D, got {attn_lse.dim()}D"
+    batch_size, num_heads, seq_len = attn_lse.shape
+    return attn_lse.transpose(1, 2).reshape(batch_size * seq_len, num_heads)
+
+
 def subclass_attention_metadata(
     name_prefix: str,
     metadata_cls: Any,
