@@ -196,6 +196,36 @@ def test_causal_conv1d_update(dim, width, seqlen, has_bias, silu_activation, ity
     assert torch.allclose(out, out_ref, rtol=rtol, atol=atol)
 
 
+def test_causal_conv1d_zero_accepted_matches_one_accepted():
+    device = DEVICE
+    batch, dim, width, seqlen = 1, 64, 4, 4
+    state_len = width - 1 + seqlen - 1
+    x = torch.randn(batch, dim, seqlen, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
+    state = torch.randn(batch + 1, dim, state_len, device=device, dtype=torch.bfloat16)
+    state_indices = torch.ones(batch, dtype=torch.int32, device=device)
+
+    zero_state = state.clone()
+    zero_out = causal_conv1d_update(
+        x.clone(),
+        zero_state,
+        weight,
+        conv_state_indices=state_indices,
+        num_accepted_tokens=torch.zeros(batch, dtype=torch.int32, device=device),
+    )
+    one_state = state.clone()
+    one_out = causal_conv1d_update(
+        x.clone(),
+        one_state,
+        weight,
+        conv_state_indices=state_indices,
+        num_accepted_tokens=torch.ones(batch, dtype=torch.int32, device=device),
+    )
+
+    torch.testing.assert_close(zero_out, one_out)
+    torch.testing.assert_close(zero_state, one_state)
+
+
 @pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("silu_activation", [False, True])
 @pytest.mark.parametrize("has_bias", [False, True])

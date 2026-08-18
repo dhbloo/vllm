@@ -575,6 +575,10 @@ def update_num_computed_tokens_for_batch_change(
 
     Requests that had drafts: corrected = prev_gpu + valid_count.
     New requests or non-draft (e.g. prefills): use CPU value directly.
+
+    A zero valid count is a staleness signal for a discarded async row.
+    Recurrent-state metadata builders must null that row's state slots before
+    kernels consume num_accepted_tokens - 1.
     """
     # Clamp because prev_positions can be -1 for new requests
     gather_indices = prev_positions.clamp(min=0)

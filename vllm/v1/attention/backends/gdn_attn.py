@@ -365,6 +365,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
             assert num_accepted_tokens is not None
             num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+            stale_spec_reqs = num_accepted_tokens == 0
+            spec_state_indices_tensor.masked_fill_(
+                stale_spec_reqs.unsqueeze(-1), NULL_BLOCK_ID
+            )
+            num_accepted_tokens = num_accepted_tokens.clamp(min=1)
 
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None

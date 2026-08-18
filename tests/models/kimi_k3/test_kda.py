@@ -490,7 +490,7 @@ def test_kda_spec_decode_correctness(
         device=DEVICE,
     ).view(num_seqs, query_len)
     num_accepted_tokens = torch.tensor(
-        [1, 2, 3],
+        [0, 2, 3],
         dtype=torch.int32,
         device=DEVICE,
     )
@@ -522,7 +522,8 @@ def test_kda_spec_decode_correctness(
     expected_state = state.clone()
     expected_outputs = []
     for seq, accepted in enumerate(num_accepted_tokens.tolist()):
-        recurrent_state = expected_state[state_indices[seq, accepted - 1]].transpose(
+        state_offset = max(accepted - 1, 0)
+        recurrent_state = expected_state[state_indices[seq, state_offset]].transpose(
             -1, -2
         )
         start = seq * query_len

@@ -540,6 +540,16 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                     :num_spec_decodes
                 ]
 
+            # A stale async row has no valid recurrent state to resume from.
+            # Null its state slots and clamp the count before kernels index
+            # state with num_accepted_tokens - 1.
+            assert spec_state_indices_tensor is not None
+            stale_spec_reqs = num_accepted_tokens == 0
+            spec_state_indices_tensor = spec_state_indices_tensor.masked_fill(
+                stale_spec_reqs.unsqueeze(-1), NULL_BLOCK_ID
+            )
+            num_accepted_tokens = num_accepted_tokens.clamp(min=1)
+
         # Unlike the shared GDN layer, Kimi-K3's prefill KDA wrapper prepares
         # its own chunk indices. Only causal-convolution metadata is needed here.
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None

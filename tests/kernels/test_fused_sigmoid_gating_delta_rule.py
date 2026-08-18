@@ -157,6 +157,8 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
     num_accepted_tokens = torch.randint(
         1, num_speculative_tokens + 1, (num_reqs,), dtype=torch.int32
     )
+    # A fully rejected row must use the first staged state, never index -1.
+    num_accepted_tokens[0] = 0
     cu_seqlens = torch.arange(
         0, num_tokens + 1, num_speculative_tokens + 1, dtype=torch.int32
     )

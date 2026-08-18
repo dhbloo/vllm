@@ -550,3 +550,64 @@ def test_aligned_block_table_matches_shared_gdn():
     )
 
     torch.testing.assert_close(actual, expected)
+
+
+def _build_kda_with_stale_row(
+    device: torch.device,
+    full_cuda_graph: bool = False,
+    mamba_cache_mode: str = "none",
+) -> tuple[KimiK3KDAMetadata, torch.Tensor, torch.Tensor]:
+    builder = _make_builder(
+        KimiK3KDAMetadataBuilder,
+        num_speculative_tokens=3,
+        full_cuda_graph=full_cuda_graph,
+        device=device,
+        mamba_cache_mode=mamba_cache_mode,
+    )
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, device).replace(
+        is_prefilling=torch.tensor([False, False])
+    )
+    block_table_before = common.block_table_tensor.clone()
+    meta = builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=common,
+        num_decode_draft_tokens_cpu=torch.tensor([3, 3], dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([0, 2], dtype=torch.int32, device=device),
+    )
+    return meta, block_table_before, common.block_table_tensor
+
+
+def _assert_stale_row_nulled(
+    meta: KimiK3KDAMetadata,
+    block_table_before: torch.Tensor,
+    block_table_after: torch.Tensor,
+    check_live_row: bool = True,
+) -> None:
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.num_accepted_tokens is not None
+    assert (meta.spec_state_indices_tensor[0] == NULL_BLOCK_ID).all()
+    if check_live_row:
+        assert not (meta.spec_state_indices_tensor[1] == NULL_BLOCK_ID).any()
+    assert meta.num_accepted_tokens.tolist() == [1, 2]
+    torch.testing.assert_close(block_table_after, block_table_before)
+
+
+def test_zero_accepted_tokens_nulls_kda_state_slots():
+    _assert_stale_row_nulled(*_build_kda_with_stale_row(DEVICE))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
+@pytest.mark.parametrize("full_cuda_graph", [False, True])
+def test_zero_accepted_tokens_nulls_kda_state_slots_cuda(
+    mamba_cache_mode: str, full_cuda_graph: bool
+):
+    _assert_stale_row_nulled(
+        *_build_kda_with_stale_row(
+            torch.device("cuda"),
+            full_cuda_graph=full_cuda_graph,
+            mamba_cache_mode=mamba_cache_mode,
+        ),
+        check_live_row=mamba_cache_mode != "align",
+    )

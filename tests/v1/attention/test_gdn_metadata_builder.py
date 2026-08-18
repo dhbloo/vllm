@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -155,6 +156,7 @@ def _build(
     builder: GDNAttentionMetadataBuilder,
     batch_spec: BatchSpec,
     num_decode_draft_tokens: list[int] | None = None,
+    num_accepted_tokens: list[int] | None = None,
 ) -> GDNAttentionMetadata:
     """Build GDN attention metadata, optionally with spec-decode kwargs."""
     common = create_common_attn_metadata(batch_spec, BLOCK_SIZE, DEVICE)
@@ -163,8 +165,12 @@ def _build(
         kwargs["num_decode_draft_tokens_cpu"] = torch.tensor(
             num_decode_draft_tokens, dtype=torch.int32
         )
-        kwargs["num_accepted_tokens"] = torch.ones(
-            batch_spec.batch_size, dtype=torch.int32, device=DEVICE
+        kwargs["num_accepted_tokens"] = torch.tensor(
+            num_accepted_tokens
+            if num_accepted_tokens is not None
+            else [1] * batch_spec.batch_size,
+            dtype=torch.int32,
+            device=DEVICE,
         )
     return builder.build(common_prefix_len=0, common_attn_metadata=common, **kwargs)
 
@@ -196,6 +202,43 @@ def test_has_initial_state_after_reclassification():
     assert meta.has_initial_state is not None
     # req0 has context_lens = 65 - 1 = 64 > 0, so has_initial_state[0] = True
     assert meta.has_initial_state[0].item() is True
+
+
+@pytest.mark.parametrize("full_cuda_graph", [False, True])
+def test_zero_accepted_tokens_nulls_state_slots(full_cuda_graph: bool):
+    builder = _create_gdn_builder(
+        num_speculative_tokens=3,
+        full_cuda_graph=full_cuda_graph,
+    )
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    meta = _build(
+        builder,
+        batch,
+        num_decode_draft_tokens=[3, 3],
+        num_accepted_tokens=[0, 2],
+    )
+
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.num_accepted_tokens is not None
+    assert (meta.spec_state_indices_tensor[0] == NULL_BLOCK_ID).all()
+    assert not (meta.spec_state_indices_tensor[1] == NULL_BLOCK_ID).any()
+    assert meta.num_accepted_tokens.tolist() == [1, 2]
+
+
+def test_zero_accepted_tokens_does_not_corrupt_block_table():
+    builder = _create_gdn_builder(num_speculative_tokens=3)
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
+    block_table_before = common.block_table_tensor.clone()
+
+    builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=common,
+        num_decode_draft_tokens_cpu=torch.tensor([3, 3], dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([0, 2], dtype=torch.int32, device=DEVICE),
+    )
+
+    torch.testing.assert_close(common.block_table_tensor, block_table_before)
 
 
 def test_full_cudagraph_spec_metadata_uses_request_count():

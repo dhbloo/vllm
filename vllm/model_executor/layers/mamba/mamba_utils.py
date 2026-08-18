@@ -348,8 +348,9 @@ Parameters:
   state: torch.Tensor - the Mamba state tensor (e.g., conv or temporal states).
   block_ids: list[int] - the list of block indices for the state to copy.
   cur_block_idx: int - current block index within `block_ids` to copy from.
-  num_accepted_tokens: int - number of accepted tokens used to compute the copy offset.
-      Range: 1 .. 1 + num_speculative_tokens (inclusive).
+  num_accepted_tokens: int - number of accepted tokens used to compute the copy
+      offset. Zero marks a stale speculative row and selects the current block.
+      Range: 0 .. 1 + num_speculative_tokens (inclusive).
 """
 
 
@@ -365,7 +366,9 @@ def get_conv_copy_spec(
     DS layout ``(num_blocks, dim, state_len)``.
     """
     src_block_id = block_ids[cur_block_idx]
-    offset = num_accepted_tokens - 1
+    # Async speculative rows can be discarded with zero valid sampled tokens.
+    # Clamp the offset so stale rows never slice from the end of the state.
+    offset = max(num_accepted_tokens - 1, 0)
     if is_conv_state_dim_first():
         # DS offset > 0 is handled by the fused postprocess kernel.
         assert offset == 0, (
@@ -388,7 +391,7 @@ def get_temporal_copy_spec(
     num_accepted_tokens: int,
 ) -> MambaCopySpec:
     """Return a MambaCopySpec for copying a temporal state slice."""
-    src_block_id = block_ids[cur_block_idx + num_accepted_tokens - 1]
+    src_block_id = block_ids[cur_block_idx + max(num_accepted_tokens - 1, 0)]
     src_state = state[src_block_id]
     return MambaCopySpec(
         start_addr=src_state.data_ptr(), num_elements=src_state.numel()
