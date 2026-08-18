@@ -515,6 +515,34 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
     return mapping
 
 
+def _get_min_moe_intermediate_per_partition(
+    config: KimiLinearConfig,
+    vllm_config: VllmConfig,
+    tp_size: int,
+    moe_intermediate_size: int,
+) -> int:
+    # K3's TP16 partition is 3072 / 16 = 192. Hopper Marlin accepts this
+    # shape (K is a multiple of 64), so avoid materializing a 256-wide padded
+    # expert. Keep the exception K3- and backend-specific; other Marlin models
+    # retain the generic 256 minimum.
+    default_minimum = (
+        192
+        if (
+            config.hidden_act == "situ"
+            and (
+                vllm_config.kernel_config.moe_backend == "triton"
+                or (
+                    vllm_config.kernel_config.moe_backend == "marlin"
+                    and tp_size == 16
+                    and moe_intermediate_size // tp_size == 192
+                )
+            )
+        )
+        else 256
+    )
+    return getattr(config, "min_moe_intermediate_per_partition", default_minimum)
+
+
 class KimiMoE(nn.Module):
     def __init__(
         self,
@@ -571,8 +599,11 @@ class KimiMoE(nn.Module):
                 "Kimi K3 MegaMoE currently requires one expert group."
             )
         self.padded_moe_intermediate_size = moe_intermediate_size
-        min_moe_intermediate_per_partition = getattr(
-            config, "min_moe_intermediate_per_partition", 256
+        min_moe_intermediate_per_partition = _get_min_moe_intermediate_per_partition(
+            config,
+            vllm_config,
+            self.tp_size,
+            moe_intermediate_size,
         )
         if self.tp_size > 1 and not vllm_config.parallel_config.enable_expert_parallel:
             moe_intermediate_per_partition = moe_intermediate_size // self.tp_size

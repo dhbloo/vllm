@@ -85,7 +85,7 @@ def unshuffle_weight(w: torch.Tensor):
     return torch.concat((first, second), dim=-1)
 
 
-def make_weights(dtype, k, n, e):
+def make_weights(dtype, k, n, e, strided_w2: bool = False):
     w1 = torch.randn((e, k, 2 * n), dtype=dtype, device="cuda")
     w1_bias = torch.randn((e, 2 * n), dtype=dtype, device="cuda")
 
@@ -113,23 +113,29 @@ def make_weights(dtype, k, n, e):
     w2 = upcast_from_mxfp(w2_tri, w2_scale_tri, dtype, axis=1)
 
     num_warps = 8
-    w_layout, w_layout_opts = layout.make_default_matmul_mxfp4_w_layout(mx_axis=1)
-    w_scale_layout, w_scale_layout_opts = (
+    w1_layout, w1_layout_opts = layout.make_default_matmul_mxfp4_w_layout(mx_axis=1)
+    w1_scale_layout, w1_scale_layout_opts = (
         layout.make_default_matmul_mxfp4_w_scale_layout(mx_axis=1, num_warps=num_warps)
     )
+    if strided_w2:
+        w2_layout, w2_layout_opts = layout.StridedLayout, {}
+        w2_scale_layout, w2_scale_layout_opts = layout.StridedLayout, {}
+    else:
+        w2_layout, w2_layout_opts = w1_layout, w1_layout_opts
+        w2_scale_layout, w2_scale_layout_opts = w1_scale_layout, w1_scale_layout_opts
 
-    w1_tri = convert_layout(wrap_torch_tensor(w1_tri, FP4), w_layout, **w_layout_opts)
+    w1_tri = convert_layout(wrap_torch_tensor(w1_tri, FP4), w1_layout, **w1_layout_opts)
     w1_scale_tri = convert_layout(
         wrap_torch_tensor(w1_scale_tri),
-        w_scale_layout,
-        **w_scale_layout_opts,
+        w1_scale_layout,
+        **w1_scale_layout_opts,
     )
 
-    w2_tri = convert_layout(wrap_torch_tensor(w2_tri, FP4), w_layout, **w_layout_opts)
+    w2_tri = convert_layout(wrap_torch_tensor(w2_tri, FP4), w2_layout, **w2_layout_opts)
     w2_scale_tri = convert_layout(
         wrap_torch_tensor(w2_scale_tri),
-        w_scale_layout,
-        **w_scale_layout_opts,
+        w2_scale_layout,
+        **w2_scale_layout_opts,
     )
 
     w1_precision_config = PrecisionConfig(
@@ -164,23 +170,44 @@ def swiglu(x, alpha: float = 1.702, limit: float = 1.0):
     return out_glu * (x_linear + 1)
 
 
+def situ(x, beta: float, linear_beta: float):
+    gate, up = torch.chunk(x.float(), 2, dim=-1)
+    gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    up = linear_beta * torch.tanh(up / linear_beta)
+    return (gate * up).to(x.dtype)
+
+
 def torch_moe_impl(
     hidden_states: torch.Tensor,  # (M, K)
     w1: torch.Tensor,  # (E, K, 2N)
     w2: torch.Tensor,  # (E, N, K)
-    w1_bias: torch.Tensor,  # (E, 2N)
-    w2_bias: torch.Tensor,  # (E, K)
+    w1_bias: torch.Tensor | None,  # (E, 2N)
+    w2_bias: torch.Tensor | None,  # (E, K)
     topk_weights: torch.Tensor,  # (M, topk)
     topk_ids: torch.Tensor,  # (M, topk)
+    activation: MoEActivation = MoEActivation.SWIGLUOAI,
+    situ_beta: float = 4.0,
+    situ_linear_beta: float = 25.0,
 ):
     w1 = w1[topk_ids, ...]
-    w1_bias = w1_bias[topk_ids, ...]
-    hidden_states = torch.einsum("bekc,bk->bec", w1, hidden_states) + w1_bias
-    hidden_states = swiglu(hidden_states, limit=7)
+    if w1_bias is not None:
+        w1_bias = w1_bias[topk_ids, ...]
+    hidden_states = torch.einsum("bekc,bk->bec", w1, hidden_states)
+    if w1_bias is not None:
+        hidden_states = hidden_states + w1_bias
+    if activation == MoEActivation.SWIGLUOAI:
+        hidden_states = swiglu(hidden_states, limit=7)
+    elif activation == MoEActivation.SITU:
+        hidden_states = situ(hidden_states, situ_beta, situ_linear_beta)
+    else:
+        raise ValueError(f"Unsupported activation: {activation}")
 
     w2 = w2[topk_ids, ...]
-    w2_bias = w2_bias[topk_ids, ...]
-    hidden_states = torch.einsum("bekc,bek->bec", w2, hidden_states) + w2_bias
+    if w2_bias is not None:
+        w2_bias = w2_bias[topk_ids, ...]
+    hidden_states = torch.einsum("bekc,bek->bec", w2, hidden_states)
+    if w2_bias is not None:
+        hidden_states = hidden_states + w2_bias
 
     # Weighted sum of experts
     hidden_states = torch.einsum("bec,be->bc", hidden_states, topk_weights)
@@ -199,6 +226,9 @@ def oai_triton_moe_impl(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     unfused: bool = False,
+    activation: MoEActivation = MoEActivation.SWIGLUOAI,
+    situ_beta: float = 4.0,
+    situ_linear_beta: float = 25.0,
 ) -> torch.Tensor:
     quant_config = mxfp4_w4a16_moe_quant_config(
         w1_bias=w1_bias,
@@ -206,7 +236,9 @@ def oai_triton_moe_impl(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
     )
-    moe_config = make_dummy_moe_config()
+    moe_config = make_dummy_moe_config(activation=activation)
+    moe_config.activation_situ_beta = situ_beta
+    moe_config.activation_situ_linear_beta = situ_linear_beta
 
     if unfused:
         fused_experts = UnfusedOAITritonExperts(moe_config, quant_config)
@@ -229,7 +261,7 @@ def oai_triton_moe_impl(
         w2=w2,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
-        activation=MoEActivation.SWIGLUOAI,
+        activation=activation,
         global_num_experts=num_experts,
         expert_map=None,
         apply_router_weight_on_input=False,
@@ -289,6 +321,66 @@ def test_oai_triton_moe(
             topk_weights,
             topk_ids,
             unfused,
+        )
+
+    assert_close(ref=out_ref, tri=out, maxtol=0.025, rmstol=0.005)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("m,k,topk", [(1, 512, 4), (16, 512, 4), (16, 3584, 16)])
+def test_oai_triton_moe_situ(m: int, k: int, topk: int, workspace_init):
+    wait_for_gpu_memory_to_clear(devices=[0], threshold_ratio=0.1)
+    set_random_seed(0)
+    dtype = torch.bfloat16
+    n, num_experts = 192, 32
+    situ_beta, situ_linear_beta = 4.0, 25.0
+    (
+        w1,
+        w2,
+        _w1_bias,
+        _w2_bias,
+        w1_tri,
+        w2_tri,
+        _w1_bias_tri,
+        _w2_bias_tri,
+        w1_precision_config,
+        w2_precision_config,
+    ) = make_weights(dtype, k, n, num_experts)
+
+    x = torch.randn((m, k), dtype=dtype, device="cuda")
+    router_logits = torch.randn(m, num_experts, device="cuda", dtype=dtype)
+    topk_weights, topk_ids = torch.topk(router_logits, k=topk, dim=-1, sorted=True)
+    topk_weights = torch.nn.functional.softmax(topk_weights, dim=-1)
+
+    with set_current_vllm_config(VllmConfig()):
+        out_ref = torch_moe_impl(
+            x,
+            w1,
+            w2,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SITU,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+        out = oai_triton_moe_impl(
+            x,
+            w1_tri,
+            w2_tri,
+            w1_precision_config,
+            w2_precision_config,
+            None,
+            None,
+            num_experts,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SITU,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
         )
 
     assert_close(ref=out_ref, tri=out, maxtol=0.025, rmstol=0.005)

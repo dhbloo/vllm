@@ -33,6 +33,16 @@ from ..utils import swiglu_limit_func
 logger = init_logger(__name__)
 
 
+@triton.jit
+def _situ_fn(input, beta, linear_beta, output_scale):
+    gate, up = tl.split(tl.reshape(input, (input.shape[0], input.shape[1] // 2, 2)))
+    gate = gate.to(tl.float32)
+    up = up.to(tl.float32)
+    gate = beta * tl.extra.cuda.libdevice.tanh(gate / beta) * tl.sigmoid(gate)
+    up = linear_beta * tl.extra.cuda.libdevice.tanh(up / linear_beta)
+    return gate * up * output_scale
+
+
 def _triton_kernel_moe_supports_current_device() -> bool:
     # Shared device gate for the OAI Triton MoE expert classes.
     # Platform-aware to avoid ROCm capability aliasing — cap (9, 0)
@@ -640,6 +650,8 @@ def triton_kernel_fused_experts(
     quant_config: FusedMoEQuantConfig | None = None,
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     apply_router_weight_on_input: bool = False,
     global_num_experts: int = -1,
     expert_map: torch.Tensor | None = None,
@@ -647,10 +659,30 @@ def triton_kernel_fused_experts(
     a1q_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Triton implementation of fused expert computation using OAI kernels."""
-    assert activation == MoEActivation.SWIGLUOAI, (
-        "Only SWIGLUOAI activation is supported"
-    )
     assert quant_config is not None
+    situ_output_scale = 1.0
+    if activation == MoEActivation.SWIGLUOAI:
+        activation_name = "swiglu"
+        activation_fn = triton_kernels.swiglu.swiglu_fn
+        activation_arg_names = ("alpha", "limit")
+        activation_args = (swiglu_alpha, swiglu_limit)
+    elif activation == MoEActivation.SITU:
+        if situ_beta is None or situ_beta <= 0:
+            raise ValueError("SITU requires activation_situ_beta > 0")
+        if situ_linear_beta is None or situ_linear_beta <= 0:
+            raise ValueError("SITU requires activation_situ_linear_beta > 0")
+        activation_name = "situ"
+        activation_fn = _situ_fn
+        w2_layout = getattr(getattr(w2, "storage", None), "layout", None)
+        use_hopper_output_rescale = (
+            getattr(w2_layout, "name", None) == "HOPPER_VALUE"
+            and quant_config.w2_bias is None
+        )
+        situ_output_scale = 0.25 if use_hopper_output_rescale else 1.0
+        activation_arg_names = ("beta", "linear_beta", "output_scale")
+        activation_args = (situ_beta, situ_linear_beta, situ_output_scale)
+    else:
+        raise ValueError(f"Unsupported OAI Triton activation: {activation}")
 
     # type check, uint8 means mxfp4
     assert hidden_states.dtype == torch.bfloat16
@@ -685,17 +717,17 @@ def triton_kernel_fused_experts(
     act = (
         FusedActivation(
             FnSpecs(
-                "swiglu",
-                triton_kernels.swiglu.swiglu_fn,
-                ("alpha", "limit"),
+                activation_name,
+                activation_fn,
+                activation_arg_names,
                 reduction_n=2,
             ),
-            (swiglu_alpha, swiglu_limit),
+            activation_args,
         )
         if not use_legacy_triton_kernels
         else FusedActivation(
-            FnSpecs("swiglu", triton_kernels.swiglu.swiglu_fn, ("alpha", "limit")),
-            (swiglu_alpha, swiglu_limit),
+            FnSpecs(activation_name, activation_fn, activation_arg_names),
+            activation_args,
             2,
         )
     )
@@ -721,6 +753,7 @@ def triton_kernel_fused_experts(
         scatter_indx=scatter_indx,
         precision_config=quant_config.w2_precision,
         gammas=None if apply_router_weight_on_input else gammas,
+        out_alpha=(1.0 / situ_output_scale if situ_output_scale != 1.0 else None),
         y=output_tensor,
     )
     output_tensor = output_tensor.view(M, K)
@@ -965,7 +998,9 @@ class OAITritonExperts(BaseOAITritonExperts):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SWIGLUOAI
+        return activation == MoEActivation.SWIGLUOAI or (
+            activation == MoEActivation.SITU and current_platform.is_cuda()
+        )
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -1035,6 +1070,8 @@ class OAITritonExperts(BaseOAITritonExperts):
             topk=topk,
             activation=activation,
             quant_config=self.quant_config,
+            situ_beta=self.moe_config.activation_situ_beta,
+            situ_linear_beta=self.moe_config.activation_situ_linear_beta,
             apply_router_weight_on_input=False,
             global_num_experts=local_num_experts,
             expert_map=None,  # applied already

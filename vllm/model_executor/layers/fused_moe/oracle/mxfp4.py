@@ -647,7 +647,16 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
     elif backend in (Mxfp4MoeBackend.MARLIN, Mxfp4MoeBackend.BATCHED_MARLIN):
-        intermediate_size = round_up(intermediate_size, 128)
+        # Hopper Marlin supports K3 SITU's native TP16 expert width: the
+        # gate/up projection has N=384 and the down projection has K=192,
+        # both compatible with its 64-wide K alignment. Do not relax the
+        # generic rounding rule for other activations or shapes.
+        if not (
+            activation == MoEActivation.SITU
+            and intermediate_size == 192
+            and hidden_size % 128 == 0
+        ):
+            intermediate_size = round_up(intermediate_size, 128)
         if current_platform.is_xpu():
             hidden_size = round_up(hidden_size, 128)
         else:
@@ -1578,9 +1587,20 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w13_weight,
             w13_weight_scale,
         )
+        # Bias-free SITU uses an exact power-of-two activation rescale in the
+        # fused Triton kernel, so it can keep Hopper's faster preswizzled
+        # layout. A down-projection bias prevents moving that scale across the
+        # GEMM, so use the numerically stable strided layout in that case.
+        use_strided_situ_down_proj = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(90)
+            and activation == MoEActivation.SITU
+            and w2_bias is not None
+        )
         w2_weight, w2_flex, w2_scale = _swizzle_mxfp4(
             w2_weight,
             w2_weight_scale,
+            force_strided_layout=use_strided_situ_down_proj,
         )
 
         w13_precision_config = PrecisionConfig(

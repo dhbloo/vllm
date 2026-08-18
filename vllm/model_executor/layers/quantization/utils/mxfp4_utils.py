@@ -27,8 +27,14 @@ def should_use_cdna4_mx_scale_swizzle() -> bool:
     return on_gfx950() and get_tensor_model_parallel_world_size() <= 2
 
 
-def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
-    """weight swizzle for mxfp4 moe, used for OAI mxfp4 kernel"""
+def _swizzle_mxfp4(
+    quant_tensor,
+    scale,
+    num_warps=8,
+    *,
+    force_strided_layout: bool = False,
+):
+    """Weight layout conversion for the OAI MXFP4 MoE kernel."""
     assert has_triton_kernels()
     import triton_kernels.matmul_ogs_details.opt_flags as opt_flags
     from triton_kernels.numerics import InFlexData
@@ -39,7 +45,10 @@ def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
     value_layout_opts: dict[str, Any] = {}
     scale_layout_opts: dict[str, Any] = {}
 
-    if (
+    if force_strided_layout:
+        value_layout = StridedLayout
+        scale_layout = StridedLayout
+    elif (
         current_platform.is_cuda()
         and current_platform.is_device_capability(90)
         and not is_torch_equal_or_newer("2.8.1")
