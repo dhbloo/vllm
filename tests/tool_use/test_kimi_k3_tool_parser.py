@@ -362,9 +362,54 @@ def test_streaming_split_markers_do_not_leak():
     assert content == "Hi"
     assert OPEN not in content
     assert SEP not in content
-    assert len(tool_deltas) == 1
+    assert tool_deltas
     assert tool_deltas[0].function.name == "calc"
-    assert json.loads(tool_deltas[0].function.arguments) == {"x": 1}
+    arguments = "".join(delta.function.arguments or "" for delta in tool_deltas)
+    assert json.loads(arguments) == {"x": 1}
+
+
+def test_streaming_emits_string_arguments_before_call_close():
+    parser = KimiK3ToolParser(DummyTokenizer())
+    request = _request()
+    chunks = [
+        f"{OPEN}tools{SEP}",
+        f'{OPEN}call tool="calc" index="1"{SEP}',
+        f'{OPEN}argument key="code" type="string"{SEP}',
+        "print(",
+        "1)",
+        f"{CLOSE}argument{SEP}",
+        f"{CLOSE}call{SEP}",
+    ]
+    previous_text = ""
+    previous_ids: list[int] = []
+    argument_deltas: list[str] = []
+    emitted_before_call_close = False
+
+    for index, chunk in enumerate(chunks, start=1):
+        current_text = previous_text + chunk
+        current_ids = [*previous_ids, index]
+        delta = parser.extract_tool_calls_streaming(
+            previous_text=previous_text,
+            current_text=current_text,
+            delta_text=chunk,
+            previous_token_ids=previous_ids,
+            current_token_ids=current_ids,
+            delta_token_ids=[index],
+            request=request,
+        )
+        if delta is not None:
+            for tool_call in delta.tool_calls or []:
+                argument_deltas.append(tool_call.function.arguments or "")
+                if index < len(chunks):
+                    emitted_before_call_close = True
+        previous_text = current_text
+        previous_ids = current_ids
+
+    streamed = "".join(argument_deltas)
+    assert emitted_before_call_close
+    assert json.loads(streamed) == {"code": "print(1)"}
+    assert OPEN not in streamed
+    assert CLOSE not in streamed
 
 
 def test_tool_call_ids_are_unique_across_messages():
