@@ -33,10 +33,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 from vllm.v1.attention.backends.mla import flashmla as flashmla_module
 from vllm.v1.attention.backends.mla import tokenspeed_mla as tokenspeed_mla_module
+from vllm.v1.attention.backends.mla import triton_mla as triton_mla_module
 from vllm.v1.attention.backends.mla.prefill import (
     MLAPrefillBackendEnum,
     get_mla_prefill_backend,
@@ -63,6 +64,13 @@ BACKENDS_TO_TEST = [
 ]
 
 DEVICE_TYPE = current_platform.device_type
+
+
+def test_triton_mla_supports_uniform_batch_cudagraphs():
+    builder = triton_mla_module.TritonMLAMetadataBuilder
+
+    assert builder._cudagraph_support == AttentionCGSupport.UNIFORM_BATCH
+    assert builder.supports_non_causal_multi_token_decode
 
 
 @pytest.mark.parametrize(
