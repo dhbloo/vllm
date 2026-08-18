@@ -338,6 +338,7 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
             content_format="string",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
+            preserve_invalid_tool_call_arguments=True,
         )
 
         rendered_conversation = _convert_developer_to_system(
@@ -364,6 +365,7 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
             content_format="string",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
+            preserve_invalid_tool_call_arguments=True,
         )
 
         rendered_conversation = _convert_developer_to_system(

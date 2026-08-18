@@ -212,7 +212,11 @@ def test_drop_null_tool_fields_does_not_mutate_input():
 
 @pytest.mark.parametrize(
     ("arguments", "expected"),
-    [("", "{}"), ('{"query":', '{"query":')],
+    [
+        ("", "{}"),
+        ('{"query":', '{"query":'),
+        ('{"query":"Kimi",}', '{"query":"Kimi",}'),
+    ],
 )
 def test_preserve_malformed_historical_tool_arguments(arguments, expected):
     messages = [
@@ -233,6 +237,52 @@ def test_preserve_malformed_historical_tool_arguments(arguments, expected):
 
     assert preserved[0]["tool_calls"][0]["function"]["arguments"] == expected
     assert messages[0]["tool_calls"][0]["function"]["arguments"] == arguments
+
+
+@pytest.mark.parametrize("arguments", ['{"query":', '{"query":"Kimi",}'])
+def test_render_messages_preserves_malformed_tool_arguments(arguments):
+    tokenizer = StubTokenizer([1, 2, 3])
+    renderer = _make_renderer(tokenizer)
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "kimi-k3",
+            "messages": [
+                {"role": "user", "content": "Search for Kimi."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": "search",
+                                "arguments": arguments,
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": "No result.",
+                },
+                {"role": "user", "content": "Continue."},
+            ],
+        }
+    )
+
+    conversation, prompt = renderer.render_messages(
+        request.messages,
+        request.build_chat_params(None, "string"),
+    )
+
+    assert prompt == {"prompt_token_ids": [1, 2, 3]}
+    assert conversation[1]["tool_calls"][0]["function"]["arguments"] == arguments
+    assert (
+        tokenizer.conversations[-1][1]["tool_calls"][0]["function"]["arguments"]
+        == arguments
+    )
 
 
 def _render_partial(message: dict[str, Any], token_ids: list[int]):

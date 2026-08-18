@@ -2772,6 +2772,29 @@ def test_postprocess_messages_null_arguments_string():
     assert tool_calls[0]["function"]["arguments"] == {}
 
 
+def test_postprocess_messages_can_preserve_invalid_arguments():
+    arguments = '{"query":"Kimi",}'
+    messages: list[ConversationMessage] = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": arguments},
+                }
+            ],
+        }
+    ]
+
+    _postprocess_messages(messages, preserve_invalid_tool_call_arguments=True)
+
+    tool_calls = messages[0]["tool_calls"]
+    assert tool_calls is not None
+    assert tool_calls[0]["function"]["arguments"] == arguments
+
+
 @pytest.mark.asyncio
 async def test_resolve_items_does_not_leak_tasks_on_partial_failure():
     """Regression test: one failing media fetch must not abandon the other

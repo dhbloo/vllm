@@ -1916,7 +1916,11 @@ def _parse_chat_message_content(
     return result
 
 
-def _postprocess_messages(messages: list[ConversationMessage]) -> None:
+def _postprocess_messages(
+    messages: list[ConversationMessage],
+    *,
+    preserve_invalid_tool_call_arguments: bool = False,
+) -> None:
     # per the Transformers docs & maintainers, tool call arguments in
     # assistant-role messages with tool_calls need to be dicts not JSON str -
     # this is how tool-use chat templates will expect them moving forwards
@@ -1953,7 +1957,12 @@ def _postprocess_messages(messages: list[ConversationMessage]) -> None:
                 # if arguments is None or empty string, set to {}
                 if content := function.get("arguments"):
                     if not isinstance(content, (dict, list)):
-                        parsed = json.loads(content)
+                        try:
+                            parsed = json.loads(content)
+                        except json.JSONDecodeError:
+                            if preserve_invalid_tool_call_arguments:
+                                continue
+                            raise
                         function["arguments"] = parsed if parsed is not None else {}
                 else:
                     function["arguments"] = {}
@@ -1965,6 +1974,8 @@ def parse_chat_messages(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    *,
+    preserve_invalid_tool_call_arguments: bool = False,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -1991,7 +2002,10 @@ def parse_chat_messages(
 
         conversation.extend(sub_messages)
 
-    _postprocess_messages(conversation)
+    _postprocess_messages(
+        conversation,
+        preserve_invalid_tool_call_arguments=preserve_invalid_tool_call_arguments,
+    )
 
     mm_data, mm_uuids = mm_tracker.resolve_items()
 
@@ -2004,6 +2018,8 @@ async def parse_chat_messages_async(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    *,
+    preserve_invalid_tool_call_arguments: bool = False,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -2030,7 +2046,10 @@ async def parse_chat_messages_async(
 
         conversation.extend(sub_messages)
 
-    _postprocess_messages(conversation)
+    _postprocess_messages(
+        conversation,
+        preserve_invalid_tool_call_arguments=preserve_invalid_tool_call_arguments,
+    )
 
     mm_data, mm_uuids = await mm_tracker.resolve_items()
 
