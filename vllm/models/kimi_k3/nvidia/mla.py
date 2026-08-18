@@ -912,7 +912,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         Supported configs (K3 fp8 policy):
           - bf16 cache        -> bf16 prefill query
-          - plain fp8 cache   -> fp8 prefill query (unscaled q/k/v; cache _k_scale)
+          - plain fp8 cache   -> fp8 prefill query when supported; otherwise
+                                 quantize for the cache insert and cast q/k/v
+                                 back to the model dtype for Hopper attention
           - fp8_ds_mla cache  -> bf16 prefill query (656B per-tile self-scaled)
         """
         prefill = attn_metadata.prefill
@@ -944,15 +946,15 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 cos_sin_cache,
             )
         elif is_quantized_kv_cache(self.kv_cache_dtype):
-            assert fp8_prefill, (
-                "Kimi-K3 fp8 KV cache requires an fp8 prefill query; enable "
-                "--attention-config '{\"use_prefill_query_quantization\": true}'."
-            )
-            # Plain per-tensor fp8: quant q/k/v (unscaled, matching forward_mha's
-            # unscaled `.to(fp8)`) and insert the fp8 latent (scaled by _k_scale).
+            # Plain per-tensor fp8: quant q/k/v (unscaled, matching
+            # forward_mha's unscaled `.to(fp8)`) and insert the fp8 latent
+            # (scaled by _k_scale). Supported backends consume the fp8 tensors
+            # directly. Hopper prefill backends consume bf16, so cast q/k/v
+            # back after preserving the fused fp8 cache insert.
             kv_cache = self.kv_cache
             if kv_cache.dtype != torch.float8_e4m3fn:
                 kv_cache = kv_cache.view(torch.float8_e4m3fn)
+            prefill_dtype = q.dtype
             q, k, v = fused_mla_qkv_quant_kv_cache_fp8_insert(
                 q,
                 k_nope,
@@ -968,6 +970,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 positions,
                 cos_sin_cache,
             )
+            if not fp8_prefill:
+                q = q.to(prefill_dtype)
+                k = k.to(prefill_dtype)
+                v = v.to(prefill_dtype)
         else:
             # Concat full K = [k_nope | k_pe] and insert [kv_c_normed | k_pe]
             # into the paged cache for these prefill tokens, in one launch.
