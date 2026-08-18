@@ -18,6 +18,7 @@ from vllm.config import (
 from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 
 pytestmark = pytest.mark.cpu_test
 
@@ -29,21 +30,106 @@ def _reset_graph_pool_id():
     pynccl_allocator._graph_pool_id = None
 
 
-def _create_vllm_config() -> MagicMock:
+def _create_vllm_config(
+    cudagraph_mode: str = "FULL",
+    capture_sizes: list[int] | None = None,
+    max_num_seqs: int = 4,
+) -> MagicMock:
+    capture_sizes = capture_sizes or [4]
     compilation_config = CompilationConfig(
-        cudagraph_mode="FULL",
-        cudagraph_capture_sizes=[4],
+        cudagraph_mode=cudagraph_mode,
+        cudagraph_capture_sizes=capture_sizes,
     )
-    compilation_config.max_cudagraph_capture_size = 4
+    compilation_config.max_cudagraph_capture_size = capture_sizes[-1]
     compilation_config.post_init_cudagraph_sizes()
 
     vllm_config = MagicMock(spec=VllmConfig)
     vllm_config.compilation_config = compilation_config
-    vllm_config.scheduler_config = SchedulerConfig.default_factory(max_num_seqs=4)
+    vllm_config.scheduler_config = SchedulerConfig.default_factory(
+        max_num_seqs=max_num_seqs
+    )
     vllm_config.parallel_config = ParallelConfig()
     vllm_config.speculative_config = None
     vllm_config.num_speculative_tokens = 0
     return vllm_config
+
+
+def test_static_spec_decode_captures_no_draft_fallback(monkeypatch):
+    """Static speculative decode must retain a graphed no-draft path."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    vllm_config = _create_vllm_config(
+        cudagraph_mode="FULL_DECODE_ONLY",
+        capture_sizes=[1, 8],
+        max_num_seqs=8,
+    )
+    speculative_config = MagicMock()
+    speculative_config.uses_dynamic_speculative_decoding.return_value = False
+    vllm_config.speculative_config = speculative_config
+    vllm_config.num_speculative_tokens = 7
+
+    manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_len=8,
+    )
+
+    capture_descs = manager._capture_descs[CUDAGraphMode.FULL]
+    assert {desc.uniform_token_count for desc in capture_descs} == {1, 8}
+
+    manager._graphs_captured = True
+    fallback_desc = manager.dispatch(
+        num_reqs=1,
+        num_tokens=1,
+        uniform_token_count=1,
+        num_active_loras=0,
+    )
+    assert fallback_desc.cg_mode == CUDAGraphMode.FULL
+    assert fallback_desc.uniform_token_count == 1
+
+
+def test_dflash_graph_manager_does_not_infer_target_no_draft_shape(monkeypatch):
+    """DSpark's seven query rows are all draft rows, not 7 draft + 0 target."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    vllm_config = _create_vllm_config(
+        cudagraph_mode="FULL_DECODE_ONLY",
+        capture_sizes=[7],
+        max_num_seqs=1,
+    )
+    speculative_config = MagicMock()
+    speculative_config.uses_dynamic_speculative_decoding.return_value = False
+    vllm_config.speculative_config = speculative_config
+    vllm_config.num_speculative_tokens = 7
+
+    manager = DFlashCudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_len=7,
+    )
+
+    capture_descs = manager._capture_descs[CUDAGraphMode.FULL]
+    assert {desc.uniform_token_count for desc in capture_descs} == {7}
 
 
 def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):

@@ -108,6 +108,7 @@ class CudaGraphManager:
         decode_query_len: int,
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
+        capture_no_draft_decode: bool = False,
     ):
         self.vllm_config = vllm_config
         self.device = device
@@ -117,6 +118,7 @@ class CudaGraphManager:
         self.cudagraph_mode = cudagraph_mode
         self.decode_query_len = decode_query_len
         self.varlen_decode = varlen_decode
+        self.capture_no_draft_decode = capture_no_draft_decode
 
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
@@ -190,31 +192,50 @@ class CudaGraphManager:
             defaultdict(list)
         )
 
+        speculative_config = self.vllm_config.speculative_config
+        dynamic_spec_decode = bool(
+            speculative_config
+            and speculative_config.uses_dynamic_speculative_decoding()
+        )
+        capture_static_no_draft_decode = bool(
+            self.capture_no_draft_decode
+            and speculative_config
+            and not dynamic_spec_decode
+        )
+        num_new_sampled_tokens_per_step = None
+        if speculative_config and (
+            dynamic_spec_decode or capture_static_no_draft_decode
+        ):
+            # Target-model decode_query_len includes both draft tokens and the
+            # newly sampled target token(s). Draft-model graph managers use
+            # their own query layout, so they must not infer a target bonus
+            # token from this difference.
+            num_new_sampled_tokens_per_step = (
+                self.decode_query_len - self.vllm_config.num_speculative_tokens
+            )
+            assert num_new_sampled_tokens_per_step > 0
+
         # When using Dynamic SD, num_speculative_tokens is the max number of
         # draft tokens. The scheduler might use a smaller number so we need
         # to capture graphs for all possible values during decode.
-        speculative_config = self.vllm_config.speculative_config
-        if (
-            speculative_config
-            and speculative_config.uses_dynamic_speculative_decoding()
-        ):
+        if dynamic_spec_decode:
+            assert num_new_sampled_tokens_per_step is not None
             num_spec_per_batch_size = (
                 speculative_config.num_speculative_tokens_per_batch_size
             )
             # uses_dynamic_speculative_decoding() guarantees this is set.
             assert num_spec_per_batch_size is not None
-            # decode_query_len = num_speculative_steps + num_new_sampled_tokens
-            # _per_step. Recover num_new_sampled_tokens_per_step
-            # from the values the manager already has.
-            num_new_sampled_tokens_per_step = (
-                self.decode_query_len - self.vllm_config.num_speculative_tokens
-            )
             # Each entry is (range_start, range_end, num_speculative_tokens).
             decode_query_lens = [
                 x[2] + num_new_sampled_tokens_per_step for x in num_spec_per_batch_size
             ]
         else:
             decode_query_lens = [self.decode_query_len]
+
+        if capture_static_no_draft_decode:
+            assert num_new_sampled_tokens_per_step is not None
+            if num_new_sampled_tokens_per_step not in decode_query_lens:
+                decode_query_lens.append(num_new_sampled_tokens_per_step)
 
         capture_varlen_decode = (
             separate_decode_routine and bool(decode_mode) and self.varlen_decode
@@ -457,6 +478,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             decode_query_len,
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
+            capture_no_draft_decode=True,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
