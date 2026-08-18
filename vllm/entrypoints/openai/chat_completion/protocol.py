@@ -205,6 +205,30 @@ class ChatCompletionNamedFunction(OpenAIBaseModel):
     name: str
 
 
+def _message_level_tool_declarations(messages: Any) -> list[dict[str, Any]]:
+    """Collect tools declared by system or developer messages."""
+    if not isinstance(messages, list):
+        return []
+
+    declarations: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in (
+            "system",
+            "developer",
+        ):
+            continue
+        tools = message.get("tools")
+        if isinstance(tools, list):
+            declarations.extend(
+                tool for tool in tools if isinstance(tool, dict) and tool
+            )
+    return declarations
+
+
+def _has_message_level_tools(messages: Any) -> bool:
+    return bool(_message_level_tool_declarations(messages))
+
+
 class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     function: ChatCompletionNamedFunction
     type: Literal["function"] = "function"
@@ -600,7 +624,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
             # layer. Collapse that default before rendering, so K3 emits a
             # model-visible tool-choice instruction only for requests with a
             # tools block.
-            tool_choice=self.tool_choice if self.tools else None,
+            tool_choice=(
+                self.tool_choice
+                if self.tools or _has_message_level_tools(self.messages)
+                else None
+            ),
             response_format=self.response_format,
         )
 
@@ -914,7 +942,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
         # if "tool_choice" is not specified but tools are provided,
         # default to "auto" tool_choice
-        if "tool_choice" not in data and data.get("tools"):
+        has_declared_tools = bool(data.get("tools")) or _has_message_level_tools(
+            data.get("messages")
+        )
+        if "tool_choice" not in data and has_declared_tools:
             data["tool_choice"] = "auto"
 
         # if "tool_choice" is "none" -- no validation is needed for tools
@@ -923,10 +954,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
         # if "tool_choice" is specified -- validation
         if "tool_choice" in data and data["tool_choice"] is not None:
-            # ensure that if "tool choice" is specified, tools are present
-            if "tools" not in data or data["tools"] is None:
+            # Ensure that a non-none tool choice has an eligible declaration.
+            if not has_declared_tools:
                 raise VLLMValidationError(
-                    "When using `tool_choice`, `tools` must be set.",
+                    "When using `tool_choice`, tools must be declared either "
+                    "at the request level or on a system/developer message.",
                     parameter="tool_choice",
                 )
 
@@ -949,7 +981,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 ' "function": {"name": "my_function"}}`'
             )
             if isinstance(data["tool_choice"], dict):
-                valid_tool = False
                 function = data["tool_choice"].get("function")
                 if not isinstance(function, dict):
                     raise VLLMValidationError(
@@ -970,14 +1001,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
                         f" in `tool_choice`! {correct_usage_message}",
                         parameter="tool_choice.function.name",
                     )
-                for tool in data["tools"]:
-                    if tool["function"]["name"] == function_name:
-                        valid_tool = True
-                        break
-                if not valid_tool:
+                eligible_tools = [
+                    tool for tool in (data.get("tools") or []) if isinstance(tool, dict)
+                ]
+                eligible_tools.extend(
+                    _message_level_tool_declarations(data.get("messages"))
+                )
+                eligible_names = {
+                    name
+                    for tool in eligible_tools
+                    if isinstance(tool.get("function"), dict)
+                    and isinstance((name := tool["function"].get("name")), str)
+                    and name
+                }
+                if function_name not in eligible_names:
                     raise VLLMValidationError(
                         "The tool specified in `tool_choice` does not match any"
-                        " of the specified `tools`",
+                        " of the declared `tools`",
                         parameter="tool_choice",
                     )
         return data

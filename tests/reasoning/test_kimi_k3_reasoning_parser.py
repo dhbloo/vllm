@@ -256,6 +256,38 @@ def test_adjust_request_keeps_xtml_markers_contiguous(request_obj):
     assert adjusted.spaces_between_special_tokens is False
 
 
+def test_message_level_tools_preserve_tool_channel_after_reasoning():
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "kimi-k3",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Use tools.",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "calc",
+                                "parameters": {"type": "object"},
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    tools_channel = "<|open|>tools<|sep|>payload<|close|>tools<|sep|>"
+
+    reasoning, content = parser.extract_reasoning(
+        f"step<|close|>think<|sep|>{tools_channel}", request
+    )
+
+    assert reasoning == "step"
+    assert content == tools_channel
+
+
 OPEN_IDS = [1, 2, 3]
 CLOSE_IDS = [4, 2, 3]
 

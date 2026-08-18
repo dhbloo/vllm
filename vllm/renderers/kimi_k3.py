@@ -35,6 +35,86 @@ def _merge_k3_media_io_kwargs(
     return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
 
 
+def _convert_developer_to_system(
+    conversation: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize system/developer messages for K3's tool declaration format."""
+    converted: list[dict[str, Any]] = []
+    for message in conversation:
+        role = message.get("role")
+        if role not in ("developer", "system"):
+            converted.append(message)
+            continue
+
+        content = message.get("content")
+        has_content = bool(
+            content
+            if isinstance(content, str)
+            else content is not None and content != []
+        )
+        tools = message.get("tools")
+        if has_content and tools:
+            converted.append({"role": "system", "tools": tools})
+            converted.append(
+                {
+                    **{key: value for key, value in message.items() if key != "tools"},
+                    "role": "system",
+                }
+            )
+        else:
+            converted.append(
+                {**message, "role": "system"} if role == "developer" else message
+            )
+    return converted
+
+
+def _drop_null_tool_fields(tools: Any) -> Any:
+    if not isinstance(tools, list):
+        return tools
+
+    cleaned = []
+    for original_tool in tools:
+        if not isinstance(original_tool, dict):
+            cleaned.append(original_tool)
+            continue
+        tool = {key: value for key, value in original_tool.items() if value is not None}
+        function = tool.get("function")
+        if isinstance(function, dict):
+            tool["function"] = {
+                key: value for key, value in function.items() if value is not None
+            }
+        cleaned.append(tool)
+    return cleaned
+
+
+def _preserve_malformed_tool_arguments(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """Keep incomplete historical tool calls renderable instead of rejecting them."""
+    preserved: list[ChatCompletionMessageParam] = []
+    for message in messages:
+        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if not isinstance(tool_calls, list):
+            preserved.append(message)
+            continue
+
+        new_calls = []
+        for original_call in tool_calls:
+            tool_call = original_call
+            if isinstance(original_call, dict):
+                function = original_call.get("function")
+                if isinstance(function, dict):
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, str) and not arguments.strip():
+                        tool_call = {
+                            **original_call,
+                            "function": {**function, "arguments": "{}"},
+                        }
+            new_calls.append(tool_call)
+        preserved.append({**message, "tool_calls": new_calls})  # type: ignore[typeddict-item]
+    return preserved
+
+
 def _dump_k3_template_value(value: Any) -> Any:
     model_dump = getattr(value, "model_dump", None)
     if callable(model_dump):
@@ -172,6 +252,8 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
             kwargs["tool_choice"] = _dump_k3_template_value(params.tool_choice)
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
+        if (tools := kwargs.get("tools")) is not None:
+            kwargs["tools"] = _drop_null_tool_fields(tools)
         kwargs["tokenize"] = True
 
         partial_message = conversation[-1] if conversation else None
@@ -251,14 +333,16 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
+            _preserve_malformed_tool_arguments(messages),
             self.model_config,
             content_format="string",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        rendered_conversation = _normalize_k3_tool_messages(conversation)
+        rendered_conversation = _convert_developer_to_system(
+            _normalize_k3_tool_messages(conversation)
+        )
         prompt = parse_dec_only_prompt(
             self._apply_chat_template(rendered_conversation, params)
         )
@@ -275,14 +359,16 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
+            _preserve_malformed_tool_arguments(messages),
             self.model_config,
             content_format="string",
             media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        rendered_conversation = _normalize_k3_tool_messages(conversation)
+        rendered_conversation = _convert_developer_to_system(
+            _normalize_k3_tool_messages(conversation)
+        )
         token_ids = await self._apply_chat_template_async(rendered_conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:

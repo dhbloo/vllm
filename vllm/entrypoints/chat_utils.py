@@ -1911,8 +1911,8 @@ def _parse_chat_message_content(
         if "task" in message and isinstance(message["task"], str):
             result_msg["task"] = message["task"]
 
-        if role == "developer":
-            result_msg["tools"] = message.get("tools", None)
+        if role in ("developer", "system") and (msg_tools := message.get("tools")):
+            result_msg["tools"] = msg_tools
     return result
 
 

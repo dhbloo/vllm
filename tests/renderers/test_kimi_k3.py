@@ -11,7 +11,10 @@ from vllm.renderers import ChatParams
 from vllm.renderers.kimi_k3 import (
     _K3_PARTIAL_RESPONSE_SUFFIX,
     KimiK3Renderer,
+    _convert_developer_to_system,
+    _drop_null_tool_fields,
     _merge_k3_media_io_kwargs,
+    _preserve_malformed_tool_arguments,
 )
 from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.registry import TokenizerRegistry
@@ -119,6 +122,117 @@ def test_apply_chat_template_forces_tokenize_and_pins_return_dict():
     assert kwargs["return_dict"] is False
     assert kwargs["tools"] == tools
     assert kwargs["thinking"] is True
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_message_tools_and_content_become_ordered_system_messages(role):
+    tools = [{"type": "function", "function": {"name": "search"}}]
+    converted = _convert_developer_to_system(
+        [{"role": role, "content": "Be concise.", "tools": tools}]
+    )
+
+    assert converted == [
+        {"role": "system", "tools": tools},
+        {"role": "system", "content": "Be concise."},
+    ]
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_render_messages_keeps_message_level_tools(role):
+    tokenizer = StubTokenizer([1, 2, 3])
+    renderer = _make_renderer(tokenizer)
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "kimi-k3",
+            "messages": [
+                {
+                    "role": role,
+                    "content": "Use search.",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "search",
+                                "parameters": {"type": "object"},
+                            },
+                        }
+                    ],
+                },
+                {"role": "user", "content": "Find it."},
+            ],
+        }
+    )
+
+    conversation, prompt = renderer.render_messages(
+        request.messages,
+        request.build_chat_params(None, "string"),
+    )
+
+    assert prompt == {"prompt_token_ids": [1, 2, 3]}
+    assert all(message["role"] != "developer" for message in conversation)
+    tool_messages = [message for message in conversation if message.get("tools")]
+    assert len(tool_messages) == 1
+    assert tool_messages[0]["role"] == "system"
+    assert tool_messages[0]["tools"][0]["function"]["name"] == "search"
+    content_messages = [
+        message for message in conversation if message.get("content") == "Use search."
+    ]
+    assert content_messages == [{"role": "system", "content": "Use search."}]
+    assert conversation.index(tool_messages[0]) < conversation.index(
+        content_messages[0]
+    )
+    assert request.tool_choice == "auto"
+    assert "tool_choice" not in tokenizer.calls[-1]
+
+
+def test_drop_null_tool_fields_does_not_mutate_input():
+    tools = [
+        {
+            "type": "function",
+            "defer_loading": None,
+            "function": {
+                "name": "search",
+                "description": None,
+                "parameters": {"type": "object"},
+            },
+        }
+    ]
+
+    cleaned = _drop_null_tool_fields(tools)
+
+    assert cleaned == [
+        {
+            "type": "function",
+            "function": {"name": "search", "parameters": {"type": "object"}},
+        }
+    ]
+    assert "defer_loading" in tools[0]
+    assert "description" in tools[0]["function"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [("", "{}"), ('{"query":', '{"query":')],
+)
+def test_preserve_malformed_historical_tool_arguments(arguments, expected):
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": arguments},
+                }
+            ],
+        }
+    ]
+
+    preserved = _preserve_malformed_tool_arguments(messages)
+
+    assert preserved[0]["tool_calls"][0]["function"]["arguments"] == expected
+    assert messages[0]["tool_calls"][0]["function"]["arguments"] == arguments
 
 
 def _render_partial(message: dict[str, Any], token_ids: list[int]):

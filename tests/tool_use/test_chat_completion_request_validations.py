@@ -41,7 +41,7 @@ def test_chat_completion_request_with_no_tools():
 @pytest.mark.parametrize("tool_choice", ["auto", "required"])
 def test_chat_completion_request_with_tool_choice_but_no_tools(tool_choice):
     with pytest.raises(
-        VLLMValidationError, match="When using `tool_choice`, `tools` must be set."
+        VLLMValidationError, match="When using `tool_choice`, tools must be declared"
     ):
         ChatCompletionRequest.model_validate(
             {
@@ -52,7 +52,7 @@ def test_chat_completion_request_with_tool_choice_but_no_tools(tool_choice):
         )
 
     with pytest.raises(
-        VLLMValidationError, match="When using `tool_choice`, `tools` must be set."
+        VLLMValidationError, match="When using `tool_choice`, tools must be declared"
     ):
         ChatCompletionRequest.model_validate(
             {
@@ -196,6 +196,66 @@ SAMPLE_TOOL = {
         },
     },
 }
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_message_level_tools_enable_auto_tool_choice(role):
+    request = ChatCompletionRequest.model_validate(
+        {
+            "messages": [
+                {
+                    "role": role,
+                    "content": "Use the declared tool.",
+                    "tools": [SAMPLE_TOOL],
+                },
+                {"role": "user", "content": "What is the weather?"},
+            ],
+            "model": "kimi-k3",
+        }
+    )
+
+    assert request.tool_choice == "auto"
+    assert request.tools is None
+    assert request.build_chat_params(None, "string").tool_choice == "auto"
+
+
+def test_named_tool_choice_accepts_message_level_declaration():
+    request = ChatCompletionRequest.model_validate(
+        {
+            "messages": [
+                {"role": "system", "content": "Use tools.", "tools": [SAMPLE_TOOL]},
+                {"role": "user", "content": "What is the weather?"},
+            ],
+            "model": "kimi-k3",
+            "tool_choice": {
+                "type": "function",
+                "function": {"name": "get_weather"},
+            },
+        }
+    )
+
+    assert request.tool_choice.function.name == "get_weather"
+
+
+def test_named_tool_choice_rejects_unknown_message_level_tool():
+    with pytest.raises(VLLMValidationError, match="does not match any"):
+        ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Use tools.",
+                        "tools": [SAMPLE_TOOL],
+                    },
+                    {"role": "user", "content": "What is the weather?"},
+                ],
+                "model": "kimi-k3",
+                "tool_choice": {
+                    "type": "function",
+                    "function": {"name": "unknown"},
+                },
+            }
+        )
 
 
 def test_structured_outputs_with_named_tool_choice_rejected():
