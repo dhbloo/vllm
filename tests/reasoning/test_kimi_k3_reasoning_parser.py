@@ -7,6 +7,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.engine.protocol import DeltaMessage
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.kimi_k3 import KimiK3Parser
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
@@ -239,15 +240,20 @@ def test_delegating_parser_thinking_false_streams_response_content():
     assert closed is None
 
 
-def test_adjust_request_keeps_xtml_markers_contiguous():
+@pytest.mark.parametrize(
+    "request_obj",
+    [
+        ChatCompletionRequest(model="test-model", messages=[]),
+        ResponsesRequest(model="test-model", input="test input"),
+    ],
+)
+def test_adjust_request_keeps_xtml_markers_contiguous(request_obj):
     parser = KimiK3ReasoningParser(DummyTokenizer())
-    request = ChatCompletionRequest(model="test-model", messages=[])
 
-    adjusted = parser.adjust_request(request)
+    adjusted = parser.adjust_request(request_obj)
 
     assert adjusted.skip_special_tokens is False
-    if hasattr(adjusted, "spaces_between_special_tokens"):
-        assert adjusted.spaces_between_special_tokens is False
+    assert adjusted.spaces_between_special_tokens is False
 
 
 OPEN_IDS = [1, 2, 3]

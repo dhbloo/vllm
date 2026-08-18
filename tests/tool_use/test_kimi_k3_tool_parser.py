@@ -477,15 +477,14 @@ def test_delegating_parser_tool_choice_none_strips_xtml_and_suppresses_calls():
     assert all(not message.tool_calls for message in messages)
 
 
-def test_adjust_request_keeps_xtml_markers_contiguous():
+@pytest.mark.parametrize("request_obj", [_request(), _responses_request()])
+def test_adjust_request_keeps_xtml_markers_contiguous(request_obj):
     parser = KimiK3ToolParser(DummyTokenizer())
-    request = _request()
 
-    adjusted = parser.adjust_request(request)
+    adjusted = parser.adjust_request(request_obj)
 
     assert adjusted.skip_special_tokens is False
-    if hasattr(adjusted, "spaces_between_special_tokens"):
-        assert adjusted.spaces_between_special_tokens is False
+    assert adjusted.spaces_between_special_tokens is False
     assert KimiK3ToolParser.supports_required_and_named is False
 
 

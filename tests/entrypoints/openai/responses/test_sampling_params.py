@@ -39,6 +39,18 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.top_k == 50
         assert sampling_params.max_tokens == 100
 
+    def test_special_token_spacing_is_mapped(self):
+        """Test special-token spacing is forwarded to the detokenizer."""
+        request = ResponsesRequest(
+            model="test-model",
+            input="test input",
+            spaces_between_special_tokens=False,
+        )
+
+        sampling_params = request.to_sampling_params(default_max_tokens=1000)
+
+        assert sampling_params.spaces_between_special_tokens is False
+
     def test_extra_sampling_params(self):
         """Test extra sampling parameters are correctly mapped."""
         request = ResponsesRequest(
