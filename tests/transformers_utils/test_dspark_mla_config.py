@@ -140,3 +140,49 @@ def test_dspark_mla_speculative_config_preserves_architecture(tmp_path):
     assert speculative_config.draft_model_config.architectures == ["K3DSparkModel"]
     assert speculative_config.draft_model_config.hf_config.model_type == "k3_dspark"
     assert speculative_config.draft_model_config.use_mla
+
+
+def test_dspark_mla_accepts_topk_drafting(tmp_path):
+    target_path = tmp_path / "target"
+    draft_path = tmp_path / "draft"
+    _write_target_config(target_path)
+    _write_dspark_config(draft_path)
+    target_config = ModelConfig(
+        model=str(target_path), tokenizer_mode="skip", max_model_len=32768
+    )
+
+    speculative_config = SpeculativeConfig(
+        model=str(draft_path),
+        method="dspark",
+        num_speculative_tokens=8,
+        dspark_draft_topk=64,
+        target_model_config=target_config,
+        target_parallel_config=ParallelConfig(),
+    )
+
+    assert speculative_config.draft_model_config.hf_config.dspark_draft_topk == 64
+
+
+def test_dspark_drafter_runs_only_on_last_pipeline_stage(tmp_path):
+    target_path = tmp_path / "target"
+    draft_path = tmp_path / "draft"
+    _write_target_config(target_path)
+    _write_dspark_config(draft_path)
+    target_config = ModelConfig(
+        model=str(target_path), tokenizer_mode="skip", max_model_len=32768
+    )
+
+    speculative_config = SpeculativeConfig(
+        model=str(draft_path),
+        method="dspark",
+        num_speculative_tokens=8,
+        target_model_config=target_config,
+        target_parallel_config=ParallelConfig(
+            pipeline_parallel_size=2,
+            tensor_parallel_size=8,
+            nnodes=2,
+        ),
+    )
+
+    assert speculative_config.draft_parallel_config.pipeline_parallel_size == 1
+    assert speculative_config.draft_parallel_config.tensor_parallel_size == 8

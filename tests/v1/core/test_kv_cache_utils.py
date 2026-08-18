@@ -2275,6 +2275,20 @@ def test_mla_draft_prefers_standard_layout_when_pages_can_be_unified():
     )
 
 
+def test_k3_hybrid_layer_counts_minimize_group_padding():
+    specs = {
+        **{f"full.{i}": new_kv_cache_spec() for i in range(69)},
+        **{f"sliding.{i}": new_sliding_window_spec() for i in range(29)},
+    }
+    assert len({spec.page_size_bytes for spec in specs.values()}) == 1
+
+    groups = get_kv_cache_groups(_grouping_config(), specs)
+
+    assert len(groups) == 3
+    assert sorted(len(group.layer_names) for group in groups) == [29, 34, 35]
+    assert {name for group in groups for name in group.layer_names} == set(specs)
+
+
 def test_mla_with_incompatible_swa_uses_one_full_allocation_group(caplog_vllm):
     # Sparse MLA pages cannot be padded safely. Keeping the draft's attention
     # compute sliding-window while promoting only its allocation semantics lets

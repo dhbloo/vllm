@@ -884,6 +884,58 @@ def test_tokenspeed_mla_noncausal_capability():
     assert tokenspeed_mla_module.TokenspeedMLABackend.supports_non_causal()
 
 
+def test_flashmla_forwards_noncausal_decode_mode(monkeypatch):
+    call: dict[str, bool] = {}
+
+    def fake_flash_mla_with_kvcache_fp8(**kwargs):
+        call["causal"] = kwargs["causal"]
+        q = kwargs["q"]
+        return torch.zeros((*q.shape[:-1], 2), dtype=q.dtype), None
+
+    monkeypatch.setattr(
+        flashmla_module,
+        "flash_mla_with_kvcache_fp8",
+        fake_flash_mla_with_kvcache_fp8,
+    )
+
+    impl = object.__new__(flashmla_module.FlashMLAImpl)
+    impl.kv_lora_rank = 2
+    impl.scale = 1.0
+    impl.kv_cache_dtype = "fp8"
+    scheduler_metadata = SimpleNamespace(
+        tile_scheduler_metadata=torch.empty((0, 8), dtype=torch.int32),
+        num_splits=torch.empty((0,), dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        causal=False,
+        decode=SimpleNamespace(
+            scheduler_metadata=scheduler_metadata,
+            block_table=torch.zeros((1, 1), dtype=torch.int32),
+            seq_lens=torch.ones((1,), dtype=torch.int32),
+        ),
+    )
+    layer = SimpleNamespace(
+        _q_scale=torch.ones((1,), dtype=torch.float32),
+        _k_scale=torch.ones((1,), dtype=torch.float32),
+    )
+
+    output, lse = impl.forward_mqa(
+        torch.zeros((2, 1, 4)),
+        torch.zeros((1, 1, 4)),
+        metadata,
+        layer,
+    )
+
+    assert flashmla_module.FlashMLABackend.supports_non_causal()
+    assert (
+        flashmla_module.FlashMLAMetadataBuilder.supports_non_causal_multi_token_decode
+    )
+    assert call["causal"] is False
+    assert output.shape == (2, 1, 2)
+    assert lse is None
+
+
 def test_flashinfer_mla_dcp_multi_token_decode_uses_per_query_bounds(monkeypatch):
     flashinfer_mla_module = pytest.importorskip(
         "vllm.v1.attention.backends.mla.flashinfer_mla"

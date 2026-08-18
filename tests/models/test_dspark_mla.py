@@ -9,10 +9,12 @@ import torch.nn as nn
 
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.models import qwen3_dspark
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.kimi_k3.nvidia import dspark_mla
 from vllm.models.kimi_k3.nvidia.dspark_mla import K3DSparkForCausalLM, K3DSparkModel
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 
 def test_dspark_mla_uses_compile_free_model_entrypoint():
@@ -102,6 +104,139 @@ def test_dspark_markov_head_is_replicated(
     bias = head.bias(markov_embed, logits_processor)
     assert markov_embed.shape == (2, 8)
     assert bias.shape == (2, 128)
+
+
+@pytest.mark.cpu_test
+def test_dspark_markov_head_fuses_projection_and_bias_add_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.model_executor.layers import logits_processor
+
+    monkeypatch.setattr(
+        logits_processor,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=None),
+    )
+    monkeypatch.setattr(qwen3_dspark.current_platform, "is_cuda", lambda: True)
+
+    head = DSparkMarkovHead(130, 130, 8, prefix="markov_head")
+    with torch.no_grad():
+        head.markov_w1.weight.normal_()
+        head.markov_w2.weight.normal_()
+    processor = LogitsProcessor(130)
+    markov_embed = head.embed(torch.tensor([1, 2]))
+    base_logits = torch.randn(2, 130)
+    expected = base_logits + head.bias(markov_embed, processor)
+    base_logits_ptr = base_logits.data_ptr()
+
+    actual = head.add_bias(base_logits, markov_embed, processor)
+
+    assert actual.data_ptr() == base_logits_ptr
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("topk", [False, True])
+def test_dspark_adaptive_confidence_preserves_step_major_pairing(topk: bool):
+    class DummyModel:
+        def __init__(self):
+            self.confidence_inputs = None
+
+        def compute_draft_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+            return torch.cat((hidden, hidden + 1, hidden + 2), dim=-1)
+
+        def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+            return token_ids.float().unsqueeze(-1)
+
+        def add_markov_bias(
+            self, logits: torch.Tensor, markov_embed: torch.Tensor
+        ) -> torch.Tensor:
+            return logits
+
+        def apply_markov_bias_gathered(
+            self,
+            markov_embed: torch.Tensor,
+            logits: torch.Tensor,
+            values: torch.Tensor,
+            index: torch.Tensor,
+        ) -> torch.Tensor:
+            return logits.scatter(1, index, values)
+
+        def compute_confidence(
+            self, hidden: torch.Tensor, markov_embed: torch.Tensor
+        ) -> torch.Tensor:
+            self.confidence_inputs = (hidden.clone(), markov_embed.clone())
+            return hidden.squeeze(-1) * 10 + markov_embed.squeeze(-1)
+
+    num_reqs = 3
+    n_spec = 2
+    max_num_reqs = 4
+    speculator = object.__new__(DSparkSpeculator)
+    speculator._draft_topk = 2 if topk else None
+    speculator.num_speculative_steps = n_spec
+    speculator.max_num_reqs = max_num_reqs
+    speculator.sample_indices = torch.tensor([0, 1, 2, 0, 3, 4, 5, 0])
+    speculator.sample_idx_mapping = torch.zeros(num_reqs * n_spec, dtype=torch.int64)
+    speculator.sample_pos = torch.ones(num_reqs * n_spec, dtype=torch.int64)
+    speculator.enable_adaptive_verification = True
+    speculator.input_buffers = SimpleNamespace(input_ids=torch.tensor([10, 20, 30]))
+    speculator._anchor_idx = torch.arange(num_reqs)
+    speculator.draft_tokens = torch.empty(max_num_reqs, n_spec, dtype=torch.int64)
+    speculator.draft_token_confidence_probs = torch.empty(max_num_reqs, n_spec)
+    speculator.model = DummyModel()
+    speculator._sample_logits = lambda logits, idx_map, sample_pos, step: (
+        torch.arange(num_reqs) + 100 + step * 10
+    )
+    head_hidden = torch.arange(num_reqs * n_spec, dtype=torch.float32).unsqueeze(-1)
+
+    speculator._sample_sequential(num_reqs, head_hidden)
+
+    hidden, markov_embed = speculator.model.confidence_inputs
+    torch.testing.assert_close(hidden.squeeze(-1), torch.arange(6.0))
+    torch.testing.assert_close(
+        markov_embed.squeeze(-1),
+        torch.tensor([10.0, 20.0, 30.0, 100.0, 101.0, 102.0]),
+    )
+    torch.testing.assert_close(
+        speculator.draft_token_confidence_probs[:num_reqs],
+        torch.tensor([[10.0, 130.0], [30.0, 141.0], [50.0, 152.0]]),
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("scale", "soft_cap", "noncontiguous"),
+    [(1.0, 10.0, False), (0.75, None, False), (1.0, None, True)],
+)
+def test_dspark_markov_head_falls_back_when_inplace_is_not_safe(
+    monkeypatch: pytest.MonkeyPatch,
+    scale: float,
+    soft_cap: float | None,
+    noncontiguous: bool,
+):
+    from vllm.model_executor.layers import logits_processor
+
+    monkeypatch.setattr(
+        logits_processor,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=None),
+    )
+    monkeypatch.setattr(qwen3_dspark.current_platform, "is_cuda", lambda: True)
+
+    head = DSparkMarkovHead(128, 128, 8, prefix="markov_head")
+    with torch.no_grad():
+        head.markov_w1.weight.normal_()
+        head.markov_w2.weight.normal_()
+    processor = LogitsProcessor(128, scale=scale, soft_cap=soft_cap)
+    markov_embed = head.embed(torch.tensor([1, 2]))
+    base_logits = torch.randn(128, 2).t() if noncontiguous else torch.randn(2, 128)
+    original_base_logits = base_logits.clone()
+    expected = base_logits + head.bias(markov_embed, processor)
+
+    actual = head.add_bias(base_logits, markov_embed, processor)
+
+    torch.testing.assert_close(base_logits, original_base_logits)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.cpu_test

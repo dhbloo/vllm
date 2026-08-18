@@ -83,6 +83,11 @@ class FlashMLABackend(MLACommonBackend):
         return capability.major in [9, 10]
 
     @classmethod
+    def supports_non_causal(cls) -> bool:
+        # DSpark query blocks attend to the committed prefix non-causally.
+        return True
+
+    @classmethod
     def supports_combination(
         cls,
         head_size: int,
@@ -118,6 +123,7 @@ class FlashMLAMetadata(MLACommonMetadata[FlashMLADecodeMetadata]):
 class FlashMLAMetadataBuilder(MLACommonMetadataBuilder[FlashMLAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
+    supports_non_causal_multi_token_decode: ClassVar[bool] = True
     reorder_batch_threshold: int = 128  # process small prefills with decode pathway
     # ^ TODO(matt): tune this
 
@@ -324,7 +330,7 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
                 tile_scheduler_metadata=scheduler_metadata.tile_scheduler_metadata,
                 num_splits=scheduler_metadata.num_splits,
                 softmax_scale=self.scale,
-                causal=True,
+                causal=attn_metadata.causal,
                 descale_q=layer._q_scale.reshape(1),
                 descale_k=layer._k_scale.reshape(1),
             )
@@ -337,7 +343,7 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
                 head_dim_v=self.kv_lora_rank,
                 tile_scheduler_metadata=scheduler_metadata,
                 softmax_scale=self.scale,
-                causal=True,
+                causal=attn_metadata.causal,
                 is_fp8_kvcache=False,
             )
 

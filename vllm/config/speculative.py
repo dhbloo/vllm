@@ -1110,13 +1110,16 @@ class SpeculativeConfig:
                                 "dspark_draft_topk must be between 1 and the "
                                 f"draft vocabulary size ({draft_vocab_size})"
                             )
-                        if (
-                            "Qwen3DSparkModel"
-                            not in self.draft_model_config.architectures
+                        supported_topk_architectures = {
+                            "Qwen3DSparkModel",
+                            "K3DSparkModel",
+                        }
+                        if not supported_topk_architectures.intersection(
+                            self.draft_model_config.architectures
                         ):
                             raise ValueError(
                                 "dspark_draft_topk is only supported by "
-                                "Qwen3DSparkModel"
+                                "Qwen3DSparkModel and K3DSparkModel"
                             )
                         hf_config.dspark_draft_topk = dspark_draft_topk
 
@@ -1324,7 +1327,8 @@ class SpeculativeConfig:
         This is mostly a copy of the target parallel config, except the tp_size.
         """
         draft_parallel_config = ParallelConfig(
-            pipeline_parallel_size=target_parallel_config.pipeline_parallel_size,
+            # The drafter runs only on the target model's last PP stage.
+            pipeline_parallel_size=1,
             tensor_parallel_size=speculative_draft_tensor_parallel_size,
             distributed_executor_backend=target_parallel_config.distributed_executor_backend,
             max_parallel_loading_workers=target_parallel_config.max_parallel_loading_workers,

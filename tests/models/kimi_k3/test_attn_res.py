@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -8,6 +10,31 @@ import torch.nn.functional as F
 from vllm.models.kimi_k3.common.mtp import fused_mtp_input
 from vllm.models.kimi_k3.nvidia.ops import attn_res
 from vllm.platforms import current_platform
+
+attn_res_module = importlib.import_module("vllm.models.kimi_k3.nvidia.ops.attn_res")
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "num_blocks", "expected"),
+    [
+        (1, 1, (2, 8)),
+        (1, 4, (8, 8)),
+        (1, 3, (4, 8)),
+        (320, 4, (2, 4)),
+    ],
+)
+def test_hopper_attn_res_launch_config(monkeypatch, num_tokens, num_blocks, expected):
+    monkeypatch.setattr(
+        attn_res_module.current_platform,
+        "is_device_capability",
+        lambda capability: capability == 90,
+    )
+
+    assert (
+        attn_res_module._get_attn_res_triton_launch_config(num_tokens, num_blocks)
+        == expected
+    )
+
 
 HIDDEN_SIZE = 7168
 MAX_BLOCKS = 8

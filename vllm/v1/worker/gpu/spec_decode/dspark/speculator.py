@@ -53,6 +53,7 @@ class DSparkSpeculator(DFlashSpeculator):
             self.num_query_per_req = self.num_speculative_steps
         else:
             self.num_query_per_req = 1 + self.num_speculative_steps
+        self.sample_step_major = True
 
         # DSpark consumes mean-pooled target aux hidden states at the target
         # layers, combined to hidden_size via main_proj. Store that combined
@@ -157,12 +158,14 @@ class DSparkSpeculator(DFlashSpeculator):
         # Sequential Markov sampling over the backbone's output hidden states.
         n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
-        # Per-(req, position) head hidden, ordered (req, step).
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        sample_indices = self.sample_indices.view(n_spec, self.max_num_reqs)[
+            :, :num_reqs
+        ].reshape(num_sample)
+        sample_hidden = head_hidden[sample_indices]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
         base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
-        base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
+        base_logits = base_logits.view(n_spec, num_reqs, vocab_size)
 
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
@@ -177,8 +180,7 @@ class DSparkSpeculator(DFlashSpeculator):
             markov_embed = self.model.markov_embed(prev)
             if self.enable_adaptive_verification:
                 confidence_markov_embeds.append(markov_embed)
-            bias = self.model.markov_bias(markov_embed)
-            logits_i = base_logits[:, i] + bias
+            logits_i = self._add_markov_bias(base_logits[i], markov_embed)
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
             )
@@ -186,13 +188,37 @@ class DSparkSpeculator(DFlashSpeculator):
             prev = draft_sampled_i
 
         if self.enable_adaptive_verification:
-            confidence = self.model.compute_confidence(
+            self._update_confidence_probs(
+                num_reqs,
+                n_spec,
                 sample_hidden,
-                torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
+                confidence_markov_embeds,
             )
-            self.draft_token_confidence_probs[:num_reqs] = confidence.view(
-                num_reqs, n_spec
-            )
+
+    def _add_markov_bias(
+        self,
+        base_logits: torch.Tensor,
+        markov_embed: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use the fused path while preserving legacy DSpark wrappers."""
+        add_markov_bias = getattr(self.model, "add_markov_bias", None)
+        if add_markov_bias is not None:
+            return add_markov_bias(base_logits, markov_embed)
+        return base_logits + self.model.markov_bias(markov_embed)
+
+    def _update_confidence_probs(
+        self,
+        num_reqs: int,
+        n_spec: int,
+        sample_hidden: torch.Tensor,
+        confidence_markov_embeds: list[torch.Tensor],
+    ) -> None:
+        """Compute and store confidence in the request-major output layout."""
+        markov_embeds = torch.stack(confidence_markov_embeds, dim=0).flatten(0, 1)
+        confidence = self.model.compute_confidence(sample_hidden, markov_embeds)
+        self.draft_token_confidence_probs[:num_reqs] = confidence.view(
+            n_spec, num_reqs
+        ).T
 
     def _sample_sequential_topk(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         """Apply the sequential Markov head only to top-k base-logit candidates.
@@ -205,9 +231,12 @@ class DSparkSpeculator(DFlashSpeculator):
         assert self._draft_topk is not None
         n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        sample_indices = self.sample_indices.view(n_spec, self.max_num_reqs)[
+            :, :num_reqs
+        ].reshape(num_sample)
+        sample_hidden = head_hidden[sample_indices]
         base_logits = self.model.compute_draft_logits(sample_hidden)
-        base_logits = base_logits.view(num_reqs, n_spec, -1)
+        base_logits = base_logits.view(n_spec, num_reqs, -1)
         base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
         # Reuse the dense backbone output as the normal sampler's input. Fill
         # once for all positions, then scatter only the corrected candidates
@@ -224,9 +253,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 confidence_markov_embeds.append(markov_embed)
             logits_i = self.model.apply_markov_bias_gathered(
                 markov_embed,
-                base_logits[:, i],
-                base_values[:, i],
-                draft_indices[:, i],
+                base_logits[i],
+                base_values[i],
+                draft_indices[i],
             )
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
@@ -235,12 +264,11 @@ class DSparkSpeculator(DFlashSpeculator):
             prev = draft_sampled_i
 
         if self.enable_adaptive_verification:
-            confidence = self.model.compute_confidence(
+            self._update_confidence_probs(
+                num_reqs,
+                n_spec,
                 sample_hidden,
-                torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
-            )
-            self.draft_token_confidence_probs[:num_reqs] = confidence.view(
-                num_reqs, n_spec
+                confidence_markov_embeds,
             )
 
     def _generate_draft(

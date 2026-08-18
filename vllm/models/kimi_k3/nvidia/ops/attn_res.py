@@ -31,6 +31,23 @@ def get_attn_res_triton_warmup_profiles(
     return tuple(profiles)
 
 
+def _get_attn_res_triton_launch_config(
+    num_tokens: int, num_blocks: int
+) -> tuple[int, int]:
+    """Select the validated Triton tile for the current GPU family."""
+    if current_platform.is_device_capability(90) and num_tokens >= 320:
+        return 2, 4
+    if current_platform.is_device_capability(90) and num_tokens < 256:
+        if num_blocks == 1:
+            return 2, 8
+        if num_blocks == 4:
+            return 8, 8
+        return 4, 8
+    if num_tokens >= 256 or num_blocks <= 1:
+        return 1, 4
+    return 4, 8
+
+
 @triton.jit
 def _attn_res_kernel(
     prefix_ptr,
@@ -211,13 +228,10 @@ def attn_res(
             output_norm_eps,
         )
     output = prefix.new_empty(prefix.shape)
-    # Tuned on GB300: source tiling helps decode, while one-source tiles scale
-    # better for prefill.
+    # The fallback policy preserves GB300 behavior and adds H200-specific
+    # decode and prefill tiles measured by the production campaign.
     # Keep get_attn_res_triton_warmup_profiles in sync with these fallbacks.
-    if num_tokens >= 256 or num_blocks <= 1:
-        block_l, num_warps = 1, 4
-    else:
-        block_l, num_warps = 4, 8
+    block_l, num_warps = _get_attn_res_triton_launch_config(num_tokens, num_blocks)
     _attn_res_kernel[(num_tokens,)](
         prefix,
         delta,

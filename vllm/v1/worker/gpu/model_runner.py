@@ -136,6 +136,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
+    supports_aux_hidden_states_over_pp,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
@@ -250,11 +251,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.speculative_config.method in ("eagle3", "dflash", "dspark"):
                 # Drafting may require auxiliary hidden states from target model outputs
                 self.use_aux_hidden_state_outputs = True
-                if self.use_pp:
-                    raise ValueError(
-                        f"{self.speculative_config.method} with pipeline parallel "
-                        "is not supported."
-                    )
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -373,6 +369,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(self.model, self.speculative_config)
+                if self.use_pp and not supports_aux_hidden_states_over_pp(self.model):
+                    raise ValueError(
+                        f"{self.speculative_config.method} with pipeline parallel "
+                        f"is not supported by {type(self.model).__name__}: it does "
+                        "not forward auxiliary hidden states across pipeline stages."
+                    )
             if isinstance(self.speculator, DraftModelSpeculator):
                 with use_workspace_lane(self._draft_workspace_lane):
                     self.speculator.load_model(self.model)
@@ -952,6 +954,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.pp_handler is not None:
             outputs = self.pp_handler.get_prev_sampled_outputs()
             if outputs is not None:
+                # Land the proposals on the same step as the matching sampled
+                # tokens, so the next _prepare_inputs splices real draft ids
+                # into input_ids instead of placeholders.
+                draft_update = outputs.pop("draft_update", None)
+                if draft_update is not None:
+                    draft_tokens, draft_idx_mapping = draft_update
+                    self.req_states.draft_tokens[draft_idx_mapping] = draft_tokens
                 self.postprocess_sampled(**outputs)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -1100,6 +1109,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return batch_state, get_uniform_decode_token_count(
             num_reqs, num_toks, max_query_len, batch_state.has_prefill
         )
+
+    def _input_fits_in_drafter(self, input_batch: InputBatch) -> bool:
+        """Return whether every request fits in the draft model context."""
+        if self.speculator is None or input_batch.num_reqs == 0:
+            return False
+
+        max_seq_len = int(
+            input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max().item()
+        )
+        requested_max_seq_len = int(
+            self.req_states.max_seq_len[input_batch.idx_mapping_np].max()
+        )
+        max_seq_len = max(max_seq_len, requested_max_seq_len)
+        num_drafter_query_tokens = getattr(
+            self.speculator, "num_query_per_req", self.num_speculative_steps
+        )
+        draft_max_model_len = (
+            self.speculative_config.max_model_len
+            if self.speculative_config is not None
+            and self.speculative_config.max_model_len is not None
+            else self.speculator.max_model_len
+        )
+        return max_seq_len + num_drafter_query_tokens <= draft_max_model_len
 
     def prepare_inputs(
         self,
@@ -1729,6 +1761,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # sampled tokens broadcast from the last rank and update local state.
             assert self.pp_handler is not None
             all_decode_next = self.pp_handler.receive(input_batch)
+            # Pair the last rank's post-propose draft send.
+            if self.num_speculative_steps > 0:
+                self.pp_handler.receive_drafts(input_batch)
             # Optimistically update num_computed_tokens for entire batch here.
             # Will be adjusted for rejections if necessary in update_requests.
             self.postprocess_num_computed_tokens(input_batch)
@@ -1816,44 +1851,62 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        draft_tokens_for_scheduler = None
         if self.speculator is not None:
             assert self.sampler is not None
-            # Let the target override the hidden state fed to the drafter
-            # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). The
-            # target returns a persistent buffer sized at max_num_batched_tokens;
-            # slice to the active token count that propose() expects.
-            spec_hidden_states = hidden_states
-            if hasattr(self.model, "get_mtp_target_hidden_states"):
-                pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
-                spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
-            with use_workspace_lane(self._draft_workspace_lane):
-                draft_tokens = self.speculator.propose(
-                    input_batch,
-                    attn_metadata,
-                    slot_mappings_by_layer,
-                    spec_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
-                    self.req_states.last_sampled_tokens,
-                    self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
-                    self.sampler.sampling_states.seeds.gpu,
-                    mm_inputs=mm_inputs,
-                )
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
-            if self.adaptive_verification is not None:
-                self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
-                )
+            if self._input_fits_in_drafter(input_batch):
+                # Let the target override the hidden state fed to the drafter
+                # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). The
+                # target returns a persistent buffer sized at max_num_batched_tokens;
+                # slice to the active token count that propose() expects.
+                spec_hidden_states = hidden_states
+                if hasattr(self.model, "get_mtp_target_hidden_states"):
+                    pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
+                    spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+                with use_workspace_lane(self._draft_workspace_lane):
+                    draft_tokens = self.speculator.propose(
+                        input_batch,
+                        attn_metadata,
+                        slot_mappings_by_layer,
+                        spec_hidden_states,
+                        aux_hidden_states,
+                        num_sampled,
+                        num_rejected,
+                        self.req_states.last_sampled_tokens,
+                        self.req_states.next_prefill_tokens,
+                        self.sampler.sampling_states.temperature.gpu,
+                        self.sampler.sampling_states.seeds.gpu,
+                        mm_inputs=mm_inputs,
+                    )
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+                draft_tokens_for_scheduler = draft_tokens
+                if self.adaptive_verification is not None:
+                    self.adaptive_verification.record_confidences(
+                        self.speculator.draft_token_confidence_probs, input_batch
+                    )
+            else:
+                # Prevent proposals from an earlier step from being reused once
+                # a request reaches the draft model's shorter context window.
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+                draft_tokens.zero_()
+                draft_tokens_for_scheduler = draft_tokens[:, :0]
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
-                self.req_states.draft_tokens[input_batch.idx_mapping],
+                draft_tokens_for_scheduler
+                if draft_tokens_for_scheduler is not None
+                else self.req_states.draft_tokens[input_batch.idx_mapping],
             )
+            # The other PP ranks have no drafter, so hand them the proposals
+            # they must feed the target on the next step.
+            if self.pp_handler is not None:
+                self.pp_handler.broadcast_drafts(
+                    self.req_states.draft_tokens[input_batch.idx_mapping],
+                    input_batch,
+                )
 
         # Post-step KV connector related operations.
         kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
