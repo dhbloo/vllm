@@ -11,7 +11,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from vllm.config import VllmConfig, replace
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.weight_utils import (
@@ -19,12 +19,48 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_download_from_modelscope,
 )
 from vllm.model_executor.models.utils import PPMissingLayer, get_draft_quant_config
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     _should_share,
     get_target_lm_head,
 )
 
 logger = init_logger(__name__)
+
+
+def _resolve_dspark_attention_backend(
+    draft_model_config: ModelConfig,
+    draft_backend: AttentionBackendEnum | None,
+    target_backend: AttentionBackendEnum | None,
+) -> AttentionBackendEnum | None:
+    if draft_backend is not None:
+        return draft_backend
+    if draft_model_config.hf_config.model_type == "deepseek_v4":
+        if target_backend is not None:
+            logger.info_once(
+                "Using the target model's %s attention backend for the "
+                "DeepSeek-V4 DSpark drafter.",
+                target_backend.name,
+            )
+        return target_backend
+    return None
+
+
+def _resolve_dspark_cache_config(
+    target_cache_config: CacheConfig,
+    draft_model_config: ModelConfig,
+    draft_cache_dtype: str | None,
+) -> CacheConfig:
+    draft_cache_config = target_cache_config
+    if draft_cache_dtype is not None:
+        draft_cache_config = replace(draft_cache_config, cache_dtype=draft_cache_dtype)
+    if (
+        draft_cache_dtype is None
+        and draft_cache_config.cache_dtype == "fp8_ds_mla"
+        and not draft_model_config.use_mla
+    ):
+        draft_cache_config = replace(draft_cache_config, cache_dtype="auto")
+    return draft_cache_config
 
 
 def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
@@ -35,10 +71,15 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
 
-    # None re-runs backend auto-selection for the draft, which can pick a
-    # different attention class than the target; fall back to the target's.
-    draft_attention_backend = (
-        speculative_config.attention_backend or vllm_config.attention_config.backend
+    draft_attention_backend = _resolve_dspark_attention_backend(
+        draft_model_config,
+        speculative_config.attention_backend,
+        vllm_config.attention_config.backend,
+    )
+    draft_cache_config = _resolve_dspark_cache_config(
+        vllm_config.cache_config,
+        draft_model_config,
+        speculative_config.kv_cache_dtype,
     )
 
     draft_vllm_config = replace(
@@ -48,14 +89,7 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
             backend=draft_attention_backend,
         ),
-        cache_config=(
-            replace(
-                vllm_config.cache_config,
-                cache_dtype=speculative_config.kv_cache_dtype,
-            )
-            if speculative_config.kv_cache_dtype is not None
-            else vllm_config.cache_config
-        ),
+        cache_config=draft_cache_config,
     )
     # VllmConfig post-init restores the target quant config because the target
     # config is retained for DSpark target-layer metadata. Override it after
@@ -171,7 +205,7 @@ def _load_target_embed_tokens_for_pp(
             if key is not None:
                 shard_path = path
                 break
-    if key is None:
+    if key is None or shard_path is None:
         raise RuntimeError(
             "DSpark under pipeline parallelism needs the target's embed_tokens "
             f"on the last stage, but no weight mapping to *embed_tokens.weight "
