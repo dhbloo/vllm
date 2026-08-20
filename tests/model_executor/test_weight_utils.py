@@ -7,9 +7,12 @@ import huggingface_hub.constants
 import pytest
 from huggingface_hub.utils import LocalEntryNotFoundError
 
+from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
+    collective_weight_load_unsafe,
     download_weights_from_hf,
     maybe_remap_kv_scale_name,
+    stage_local_weight_load,
 )
 
 
@@ -279,6 +282,54 @@ class TestKvCacheScaleMapper:
             combined._map_name("model.layers.0.self_attn.k_scale")
             == "model.layers.0.self_attn.attn.k_scale"
         )
+
+
+class _FakeGroup:
+    def __init__(self, world_size: int):
+        self.world_size = world_size
+
+
+def test_stage_local_weight_load_scoping(monkeypatch):
+    """The marker must nest and unwind, including on an exception."""
+    monkeypatch.setattr(weight_utils, "get_pp_group", lambda: _FakeGroup(2))
+
+    assert not collective_weight_load_unsafe()
+    with stage_local_weight_load():
+        assert collective_weight_load_unsafe()
+        with stage_local_weight_load():
+            assert collective_weight_load_unsafe()
+        assert collective_weight_load_unsafe()
+    assert not collective_weight_load_unsafe()
+
+    with pytest.raises(RuntimeError):
+        with stage_local_weight_load():
+            raise RuntimeError("boom")
+    assert not collective_weight_load_unsafe()
+
+
+@pytest.mark.parametrize(
+    "pp_size,expected", [(1, False), (2, True)], ids=["no-pp", "pp2"]
+)
+def test_collective_load_only_unsafe_under_pp(monkeypatch, pp_size, expected):
+    """Without PP every rank loads the drafter, so the collective path is fine.
+
+    Under PP only the last stage does, and a collective loader would park those
+    ranks in a broadcast the earlier stages never enter.
+    """
+    monkeypatch.setattr(weight_utils, "get_pp_group", lambda: _FakeGroup(pp_size))
+    with stage_local_weight_load():
+        assert collective_weight_load_unsafe() is expected
+
+
+def test_collective_load_safe_without_pp_group(monkeypatch):
+    """Outside a worker there is no PP group; report safe rather than raising."""
+
+    def _no_group():
+        raise AssertionError("pipeline model parallel group is not initialized")
+
+    monkeypatch.setattr(weight_utils, "get_pp_group", _no_group)
+    with stage_local_weight_load():
+        assert not collective_weight_load_unsafe()
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import IO, Any
 
@@ -34,7 +35,11 @@ from vllm.config.load import (
     DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     LoadConfig,
 )
-from vllm.distributed import get_tensor_model_parallel_rank, get_world_group
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_world_group,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
     QuantizationConfig,
@@ -63,6 +68,42 @@ except ImportError:
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 
 logger = init_logger(__name__)
+
+# Set while loading weights that only the current pipeline stage's ranks load.
+_stage_local_load: ContextVar[bool] = ContextVar("_stage_local_load", default=False)
+
+
+@contextmanager
+def stage_local_weight_load() -> Generator[None]:
+    """Mark a checkpoint that only this pipeline stage's ranks load.
+
+    The collective loaders split the files across the world process group and
+    broadcast each tensor to the rest of it, so every world rank has to iterate
+    the same weights in the same order. A speculative drafter is built on the
+    last stage alone, so under PP those ranks would block in a broadcast the
+    earlier stages never enter.
+
+    The flag is read when the iterator starts, so the model's `load_weights`
+    has to run inside this context -- creating the iterator here and consuming
+    it outside is not enough.
+    """
+    token = _stage_local_load.set(True)
+    try:
+        yield
+    finally:
+        _stage_local_load.reset(token)
+
+
+def collective_weight_load_unsafe() -> bool:
+    """Whether a collective loader would hang on the load now in progress."""
+    if not _stage_local_load.get():
+        return False
+    try:
+        return get_pp_group().world_size > 1
+    except AssertionError:
+        # Entering here only in unit tests, where PP is never initialized.
+        return False
+
 
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.
