@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from vllm.model_executor.models import qwen3_dspark
 from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 pytestmark = pytest.mark.cpu_test
 
@@ -42,6 +43,11 @@ def test_dspark_loader_restores_draft_quant_config(monkeypatch):
         "vllm.model_executor.models.qwen3_dflash.dflash_has_any_non_causal",
         lambda _: False,
     )
+    monkeypatch.setattr(
+        eagle_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
 
     draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen3"), use_mla=False
@@ -57,7 +63,7 @@ def test_dspark_loader_restores_draft_quant_config(monkeypatch):
         quant_config=object(),
     )
     target_model = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=None),
+        model=SimpleNamespace(embed_tokens=object()),
         lm_head=None,
     )
 
