@@ -1417,8 +1417,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
             if prefix_sum is not None:
                 hidden_states = hidden_states + prefix_sum
-            tensors = {"hidden_states": hidden_states, "residual": residual}
-            tensors.update(self.pack_local_aux_for_last(aux_hidden_states))
+            tensors = {
+                "hidden_states": hidden_states,
+                "residual": residual,
+                **self.pack_local_aux_for_last(aux_hidden_states),
+            }
             return IntermediateTensors(tensors)
 
         if self.use_attn_res:

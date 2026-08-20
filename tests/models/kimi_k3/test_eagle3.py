@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import torch
 
+from vllm.distributed import parallel_state
 from vllm.model_executor.models.interfaces import supports_eagle3
 from vllm.models.kimi_k3.nvidia import model as kimi_model
 from vllm.models.kimi_k3.nvidia.model import (
@@ -21,6 +22,16 @@ def _make_kimi_linear_model() -> KimiLinearModel:
     object.__setattr__(model, "use_sequence_parallel", False)
     object.__setattr__(model, "use_attn_res", False)
     return model
+
+
+def _patch_single_rank_pp(monkeypatch):
+    pp_group = SimpleNamespace(
+        is_first_rank=True,
+        is_last_rank=True,
+        world_size=1,
+    )
+    monkeypatch.setattr(kimi_model, "get_pp_group", lambda: pp_group)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
 
 
 def test_kimi_k3_advertises_eagle3_support():
@@ -72,11 +83,7 @@ def test_kimi_linear_forward_extracts_standard_aux_hidden_states(monkeypatch):
     )
     object.__setattr__(model, "aux_hidden_state_layers", (0, 1))
     object.__setattr__(model, "use_attn_res", False)
-    monkeypatch.setattr(
-        kimi_model,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
+    _patch_single_rank_pp(monkeypatch)
 
     output, aux_hidden_states = model.forward(
         input_ids=None,
@@ -119,11 +126,7 @@ def test_kimi_linear_forward_extracts_attn_res_aux_hidden_states(monkeypatch):
         "output_attn_res_proj",
         SimpleNamespace(weight=torch.ones(1, 2)),
     )
-    monkeypatch.setattr(
-        kimi_model,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
+    _patch_single_rank_pp(monkeypatch)
     final_attn_res = Mock(return_value=final_hidden_states)
     monkeypatch.setattr(kimi_model, "attn_res", final_attn_res)
 
@@ -175,11 +178,7 @@ def test_attn_res_stream_capture_receives_the_layer_outputs_in_order(monkeypatch
         "output_attn_res_proj",
         SimpleNamespace(weight=torch.ones(1, 2)),
     )
-    monkeypatch.setattr(
-        kimi_model,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
+    _patch_single_rank_pp(monkeypatch)
     monkeypatch.setattr(kimi_model, "attn_res", Mock(return_value=torch.zeros(1, 2)))
     monkeypatch.setenv("VLLM_KIMI_K3_AUX_ATTN_RES_STREAM", "1")
 
@@ -199,3 +198,8 @@ def test_attn_res_stream_capture_receives_the_layer_outputs_in_order(monkeypatch
     assert got_pending is layer_hidden_states
     assert got_residual is block_residual
     torch.testing.assert_close(aux_hidden_states[0], captured)
+
+
+def test_kimi_forward_does_not_name_dict_update():
+    """The compile wrapper rejects a forward that names ``dict.update``."""
+    assert "update" not in KimiLinearModel.forward.__code__.co_names
