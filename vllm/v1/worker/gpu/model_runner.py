@@ -1118,10 +1118,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         max_seq_len = int(
             input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max().item()
         )
-        requested_max_seq_len = int(
-            self.req_states.max_seq_len[input_batch.idx_mapping_np].max()
-        )
-        max_seq_len = max(max_seq_len, requested_max_seq_len)
         num_drafter_query_tokens = getattr(
             self.speculator, "num_query_per_req", self.num_speculative_steps
         )
@@ -1887,9 +1883,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else:
                 # Prevent proposals from an earlier step from being reused once
                 # a request reaches the draft model's shorter context window.
-                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
-                draft_tokens.zero_()
-                draft_tokens_for_scheduler = draft_tokens[:, :0]
+                self.req_states.draft_tokens.index_fill_(0, input_batch.idx_mapping, 0)
+                draft_tokens_for_scheduler = self.req_states.draft_tokens[
+                    input_batch.idx_mapping
+                ][:, :0]
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

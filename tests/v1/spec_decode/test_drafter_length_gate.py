@@ -42,14 +42,20 @@ def test_v2_drafter_length_gate_includes_query_window():
     assert not fits(runner, _input_batch(upper_bounds=[125], idx_mapping=[0]))
 
 
-def test_v2_drafter_length_gate_honors_requested_maximum():
+def test_v2_drafter_length_gate_ignores_requested_maximum():
+    """Gate on the live length, not on prompt_len + max_tokens.
+
+    An unset max_tokens is clamped to the whole remaining context, so a
+    requested ceiling always reaches max_model_len and can never leave room
+    for the drafter query window. Gating on it disables speculation for every
+    uncapped request from its first decode step.
+    """
     runner = _runner(draft_max_model_len=128)
     batch = _input_batch(upper_bounds=[32, 48], idx_mapping=[0, 1])
 
-    # Request 1 may grow to 120 tokens and needs four more drafter queries.
     assert GPUModelRunner._input_fits_in_drafter(runner, batch)
-    runner.req_states.max_seq_len[1] = 125
-    assert not GPUModelRunner._input_fits_in_drafter(runner, batch)
+    runner.req_states.max_seq_len[1] = 128
+    assert GPUModelRunner._input_fits_in_drafter(runner, batch)
 
 
 def test_v2_drafter_length_gate_rejects_empty_batch():
