@@ -20,6 +20,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_local_expert_ids,
 )
 from vllm.model_executor.model_loader.weight_utils import (
+    collective_weight_load_unsafe,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
@@ -264,12 +265,29 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.use_tqdm_on_load,
             )
         elif use_safetensors:
-            if self.load_config.load_format == "fastsafetensors":
+            load_format = self.load_config.load_format
+            if (
+                load_format in ("fastsafetensors", "instanttensor")
+                and collective_weight_load_unsafe()
+            ):
+                # These exchange shards over the world process group, and
+                # fastsafetensors additionally addresses the broadcast source by
+                # its group-local rank, so neither survives a checkpoint that
+                # only some of the world's ranks load.
+                logger.warning_once(
+                    "Loading this checkpoint with the plain safetensors reader "
+                    "instead of '%s': only the last pipeline stage's ranks load "
+                    "it, and the collective loaders require every rank in the "
+                    "world group to iterate it in lockstep.",
+                    load_format,
+                )
+                load_format = "safetensors"
+            if load_format == "fastsafetensors":
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
                 )
-            elif self.load_config.load_format == "instanttensor":
+            elif load_format == "instanttensor":
                 weights_iterator = instanttensor_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
